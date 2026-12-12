@@ -77,12 +77,16 @@ export default function VouchersList() {
             {vouchers.map((v: any) => {
               // Calculate total debit
               const amount = v.lines?.reduce((sum: number, line: any) => sum + (Number(line.debit) || 0), 0) || 0;
+              const partyLines = (v.lines || []).filter((l: any) => l.party_name);
+              const uniqueParties = Array.from(
+                new Map(partyLines.map((l: any) => [l.party_id, { id: l.party_id, name: l.party_name }])).values()
+              ) as { id: number; name: string }[];
               
               return (
                 <div key={v.id} className="card" style={{ padding: 16, opacity: v.status === 'REVERSED' || v.status === 'CANCELLED' ? 0.6 : 1 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span style={{ 
                           fontSize: 10, 
                           fontWeight: 700, 
@@ -95,9 +99,33 @@ export default function VouchersList() {
                         </span>
                         <p style={{ fontWeight: 600, fontSize: 13 }}>{v.series ? `${v.series}-` : ''}{v.number || `#${v.id}`}</p>
                       </div>
-                      <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>{formatDateShort(v.voucher_date)}</p>
+                      {uniqueParties.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                          {uniqueParties.map((pt) => (
+                            <button
+                              key={pt.id}
+                              type="button"
+                              onClick={() => navigate(`/parties/${pt.id}`)}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                padding: 0,
+                                fontSize: 15,
+                                fontWeight: 700,
+                                color: 'var(--text-primary)',
+                                cursor: 'pointer',
+                                textAlign: 'left',
+                                wordBreak: 'break-word',
+                              }}
+                            >
+                              {pt.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>{formatDateShort(v.voucher_date)}</p>
                     </div>
-                    <div style={{ textAlign: 'right' }}>
+                    <div style={{ textAlign: 'right', flexShrink: 0 }}>
                       <p style={{ fontWeight: 700, fontSize: 15, color: 'var(--text)' }}>
                         {formatCurrency(amount)}
                       </p>

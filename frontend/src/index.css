@@ -1324,4 +1324,19 @@ body {
   background: rgba(239, 68, 68, 0.05);
 }
 
+/* ── iPad & Touch Smoothness Optimizations ────────────────────────────────── */
+button, a, input, select, textarea,
+.nav-item, .list-item, .compact-record-card, .invoice-big-card, .card-action-btn {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app-main-content,
+.modal-sheet,
+.bottom-nav {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+
 

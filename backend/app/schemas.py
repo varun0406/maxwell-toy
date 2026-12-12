@@ -496,6 +496,8 @@ class VoucherLineCreate(VoucherLineBase):
 class VoucherLineOut(VoucherLineBase):
     id: int
     voucher_id: int
+    party_name: Optional[str] = None
+    account_name: Optional[str] = None
     model_config = {"from_attributes": True}
 
 

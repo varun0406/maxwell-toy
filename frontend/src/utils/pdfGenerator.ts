@@ -565,3 +565,93 @@ export async function generateAndShareAgingReport(agingData: any[]) {
     window.open(blobUrl, `_blank_${Date.now()}`);
   }
 }
+
+// ── Accounts Receivable (A/R) Full PDF Report ─────────────────────────────────
+
+export async function generateAndShareARReport(arParties: any[], totalAR?: number) {
+  const doc = new jsPDF();
+  const today = new Date().toLocaleDateString('en-IN');
+
+  doc.setFontSize(18);
+  doc.text('ACCOUNTS RECEIVABLE (A/R) REPORT', 105, 18, { align: 'center' });
+
+  doc.setFontSize(10);
+  doc.text('Maxwell Accounting', 14, 28);
+  doc.text(`Date: ${today} · ${arParties.length} Parties`, 135, 28);
+
+  doc.setDrawColor(234, 179, 8);
+  doc.setLineWidth(0.5);
+  doc.line(14, 33, 196, 33);
+
+  const sumInvoiced = arParties.reduce((s, p) => s + Number(p.total_invoiced || 0), 0);
+  const sumPaid = arParties.reduce((s, p) => s + Number(p.total_paid || 0), 0);
+  const sumOutstanding = totalAR !== undefined
+    ? Number(totalAR)
+    : arParties.reduce((s, p) => s + Number(p.outstanding || 0), 0);
+
+  const tableData = arParties.map((p: any, idx: number) => [
+    String(idx + 1),
+    p.party_name || '',
+    `Rs. ${Number(p.total_invoiced || 0).toFixed(2)}`,
+    `Rs. ${Number(p.total_paid || 0).toFixed(2)}`,
+    `Rs. ${Number(p.outstanding || 0).toFixed(2)}`,
+  ]);
+
+  tableData.push([
+    '',
+    `TOTAL (${arParties.length} Parties)`,
+    `Rs. ${sumInvoiced.toFixed(2)}`,
+    `Rs. ${sumPaid.toFixed(2)}`,
+    `Rs. ${sumOutstanding.toFixed(2)}`,
+  ]);
+
+  autoTable(doc, {
+    startY: 38,
+    head: [['#', 'Party Name', 'Invoiced', 'Collected', 'Outstanding']],
+    body: tableData,
+    theme: 'striped',
+    headStyles: { fillColor: [234, 179, 8], textColor: [0, 0, 0], fontStyle: 'bold' },
+    styles: { fontSize: 8.5, cellPadding: 2.5 },
+    columnStyles: {
+      0: { cellWidth: 10, halign: 'center' },
+      1: { cellWidth: 74 },
+      2: { halign: 'right' },
+      3: { halign: 'right' },
+      4: { halign: 'right', fontStyle: 'bold' },
+    },
+    didParseCell: function(data: any) {
+      if (data.row.index === tableData.length - 1) {
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.fillColor = [240, 240, 240];
+      }
+    },
+  });
+
+  const fileName = `AR_Report_${today.replace(/\//g, '-')}.pdf`;
+  const pdfOutput = doc.output('datauristring');
+  const base64Data = pdfOutput.split(',')[1];
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const savedFile = await Filesystem.writeFile({
+        path: fileName,
+        data: base64Data,
+        directory: Directory.Cache,
+      });
+
+      await Share.share({
+        title: 'Accounts Receivable Report',
+        text: 'Please find attached the Accounts Receivable (A/R) report.',
+        url: savedFile.uri,
+        dialogTitle: 'Share A/R Report',
+      });
+    } catch (err) {
+      console.error('Error sharing A/R report', err);
+      alert('Error sharing PDF on device');
+    }
+  } else {
+    const blob = doc.output('blob');
+    const blobUrl = URL.createObjectURL(blob);
+    window.open(blobUrl, `_blank_${Date.now()}`);
+  }
+}

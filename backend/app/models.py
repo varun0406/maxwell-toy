@@ -488,6 +488,14 @@ class VoucherLine(Base):
     party = relationship("Party")
     item = relationship("ItemMaster")
 
+    @property
+    def party_name(self):
+        return self.party.name if self.party else None
+
+    @property
+    def account_name(self):
+        return self.account.name if self.account else None
+
     __table_args__ = (
         Index("ix_voucher_lines_account", "account_id"),
         Index("ix_voucher_lines_party", "party_id"),

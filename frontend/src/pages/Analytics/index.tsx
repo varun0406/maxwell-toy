@@ -9,8 +9,9 @@ import {
   ComposedChart, Line
 } from 'recharts';
 
-import { Download, X, FileText } from 'lucide-react';
-import { generateAndShareAgingReport } from '../../utils/pdfGenerator';
+import { Download, X, FileText, Search } from 'lucide-react';
+import { generateAndShareAgingReport, generateAndShareARReport } from '../../utils/pdfGenerator';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { api } from '../../api/client';
 
 const COLORS = ['#eab308', '#10b981', '#3b82f6', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#14b8a6', '#f97316', '#84cc16'];
@@ -28,9 +29,13 @@ export default function Analytics() {
   const [invPage, setInvPage] = useState(0);
   const [pmtPage, setPmtPage] = useState(0);
   const [arPage, setArPage] = useState(0);
+  const [arSearch, setArSearch] = useState('');
+  const [printingAr, setPrintingAr] = useState(false);
+  const debouncedArSearch = useDebouncedValue(arSearch, 250);
 
   // Reset pages on tab switch
   useEffect(() => { setInvPage(0); setPmtPage(0); setArPage(0); }, [tab]);
+  useEffect(() => { setArPage(0); }, [debouncedArSearch]);
 
   const { data: summary } = useQuery({
     queryKey: ['dashboard'],
@@ -74,8 +79,8 @@ export default function Analytics() {
   });
 
   const { data: arData } = useQuery({
-    queryKey: ['reports-ar', arPage],
-    queryFn: () => analyticsApi.parties(undefined, arPage * PAGE_SIZE, PAGE_SIZE).then(r => r.data),
+    queryKey: ['reports-ar', arPage, debouncedArSearch],
+    queryFn: () => analyticsApi.parties(debouncedArSearch || undefined, arPage * PAGE_SIZE, PAGE_SIZE).then(r => r.data),
     enabled: tab === 'ar',
   });
 
@@ -524,49 +529,82 @@ export default function Analytics() {
             </div>
           </div>
           <div style={{ background: 'var(--bg-card)', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border)', overflow: 'hidden' }}>
-            <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ fontSize: 16, fontWeight: 700 }}>Accounts Receivable</h3>
-              <button 
-                onClick={async () => {
-                  try {
-                    const token = localStorage.getItem('token');
-                    const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1'}/analytics/ar-report/csv`, {
-                      headers: { 'Authorization': `Bearer ${token}` }
-                    });
-                    if (!res.ok) throw new Error('Failed to download report');
-                    const blob = await res.blob();
-                    const url = window.URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `AR_Report_${new Date().toISOString().split('T')[0]}.csv`;
-                    document.body.appendChild(a);
-                    a.click();
-                    window.URL.revokeObjectURL(url);
-                    document.body.removeChild(a);
-                  } catch (e) {
-                    console.error(e);
-                    alert('Could not download A/R report.');
-                  }
-                }}
-                style={{
-                  background: 'var(--primary)',
-                  color: 'white',
-                  border: 'none',
-                  padding: '6px 12px',
-                  borderRadius: 'var(--radius-md)',
-                  cursor: 'pointer',
-                  fontSize: 13,
-                  fontWeight: 600
-                }}
-              >
-                Download A/R Report (CSV)
-              </button>
-              <button
-                onClick={() => window.print()}
-                style={{ marginLeft: 8, background: 'var(--bg-elevated)', color: 'var(--text-primary)', border: '1px solid var(--border)', padding: '6px 12px', borderRadius: 'var(--radius-md)', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
-              >
-                Print
-              </button>
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+              <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>Accounts Receivable</h3>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button 
+                  onClick={async () => {
+                    try {
+                      const token = localStorage.getItem('token');
+                      const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1'}/analytics/ar-report/csv`, {
+                        headers: { 'Authorization': `Bearer ${token}` }
+                      });
+                      if (!res.ok) throw new Error('Failed to download report');
+                      const blob = await res.blob();
+                      const url = window.URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `AR_Report_${new Date().toISOString().split('T')[0]}.csv`;
+                      document.body.appendChild(a);
+                      a.click();
+                      window.URL.revokeObjectURL(url);
+                      document.body.removeChild(a);
+                    } catch (e) {
+                      console.error(e);
+                      alert('Could not download A/R report.');
+                    }
+                  }}
+                  style={{
+                    background: 'var(--primary)',
+                    color: 'white',
+                    border: 'none',
+                    padding: '6px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    cursor: 'pointer',
+                    fontSize: 13,
+                    fontWeight: 600
+                  }}
+                >
+                  CSV
+                </button>
+                <button
+                  disabled={printingAr}
+                  onClick={async () => {
+                    setPrintingAr(true);
+                    try {
+                      const res = await analyticsApi.parties(debouncedArSearch || undefined, 0, 10000);
+                      const allMatching = (res.data?.items || []).filter((p: any) => Number(p.outstanding) > 0);
+                      const sumMatching = allMatching.reduce((s: number, p: any) => s + Number(p.outstanding || 0), 0);
+                      await generateAndShareARReport(allMatching, sumMatching);
+                    } catch (e) {
+                      console.error(e);
+                      alert('Failed to generate A/R PDF.');
+                    } finally {
+                      setPrintingAr(false);
+                    }
+                  }}
+                  style={{ background: 'var(--accent)', color: 'white', border: 'none', padding: '6px 12px', borderRadius: 'var(--radius-md)', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
+                >
+                  {printingAr ? 'Generating PDF…' : '📄 Print / PDF (All)'}
+                </button>
+              </div>
+            </div>
+
+            {/* A/R Search Bar */}
+            <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', gap: 8, background: 'var(--bg-elevated)' }}>
+              <Search size={16} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+              <input
+                type="text"
+                placeholder="Search party name in A/R…"
+                value={arSearch}
+                onChange={(e) => setArSearch(e.target.value)}
+                style={{ flex: 1, border: 'none', background: 'transparent', outline: 'none', fontSize: 13.5, color: 'var(--text-primary)' }}
+              />
+              {arSearch && (
+                <button onClick={() => setArSearch('')} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: 2 }}>
+                  <X size={14} />
+                </button>
+              )}
             </div>
             {arParties.length === 0 ? (
               <div className="empty-state"><p>No outstanding balances</p></div>

@@ -105,11 +105,17 @@ def list_vouchers(
     current_user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    query = db.query(models.Voucher)
+    from sqlalchemy.orm import joinedload
+    query = db.query(models.Voucher).options(
+        joinedload(models.Voucher.lines).joinedload(models.VoucherLine.party),
+        joinedload(models.Voucher.lines).joinedload(models.VoucherLine.account),
+    )
     if voucher_type:
         query = query.filter(models.Voucher.voucher_type == voucher_type)
     
-    total = query.count()
+    total = db.query(models.Voucher).filter(
+        *([models.Voucher.voucher_type == voucher_type] if voucher_type else [])
+    ).count()
     vouchers = query.order_by(models.Voucher.voucher_date.desc(), models.Voucher.id.desc()).offset(skip).limit(limit).all()
     
     return {
