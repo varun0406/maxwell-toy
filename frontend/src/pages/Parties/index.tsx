@@ -708,6 +708,11 @@ export function PartyDetail() {
           invoices={statementInvoices}
           unallocated={totalUnallocated}
           journalBalance={Number(party.total_journal || 0)}
+          hasUnallocated={hasUnallocated}
+          onSettleBills={() => {
+            setShowStatementPreview(false);
+            setShowAllocateModal(true);
+          }}
           onClose={() => setShowStatementPreview(false)}
           onDownload={() => {
             generateAndSharePartyStatement(party, statementInvoices, totalUnallocated, Number(party.total_journal || 0));
@@ -725,6 +730,8 @@ function StatementPreviewModal({
   invoices,
   unallocated,
   journalBalance,
+  hasUnallocated,
+  onSettleBills,
   onClose,
   onDownload,
 }: {
@@ -732,25 +739,34 @@ function StatementPreviewModal({
   invoices: any[];
   unallocated: number;
   journalBalance: number;
+  hasUnallocated?: boolean;
+  onSettleBills?: () => void;
   onClose: () => void;
   onDownload: () => void;
 }) {
   const today = new Date().toLocaleDateString('en-IN');
-  const totalBills = invoices.reduce((s: number, i: any) => s + Number(i.balance_due), 0);
+  // Sort old-to-new by invoice_date, then id
+  const sortedInvoices = [...invoices].sort(
+    (a: any, b: any) =>
+      new Date(a.invoice_date).getTime() - new Date(b.invoice_date).getTime() || Number(a.id) - Number(b.id)
+  );
+  const totalBillAmt = sortedInvoices.reduce((s: number, i: any) => s + Number(i.amount || 0), 0);
+  const totalRecvdAmt = sortedInvoices.reduce((s: number, i: any) => s + Math.max(0, Number(i.amount || 0) - Number(i.balance_due || 0)), 0);
+  const totalBills = sortedInvoices.reduce((s: number, i: any) => s + Number(i.balance_due || 0), 0);
   const netPayable = totalBills - unallocated + journalBalance;
 
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div
         className="modal-sheet"
-        style={{ maxWidth: 540, maxHeight: '90vh', overflowY: 'auto' }}
+        style={{ maxWidth: 620, maxHeight: '90vh', overflowY: 'auto' }}
         onClick={e => e.stopPropagation()}
       >
         <div className="modal-handle" />
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 16 }}>
           <div>
             <h2 className="modal-title" style={{ marginBottom: 2 }}>Outstanding Statement</h2>
-            <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>{today}</p>
+            <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>{today} · Oldest to Newest</p>
           </div>
           <button onClick={onClose} style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: 4 }}>✕</button>
         </div>
@@ -765,32 +781,47 @@ function StatementPreviewModal({
 
         {/* Invoice table */}
         <div style={{ overflowX: 'auto', marginBottom: 16 }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
             <thead>
               <tr style={{ background: 'var(--bg-elevated)', borderBottom: '2px solid var(--border)' }}>
-                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: 700, color: 'var(--text-secondary)' }}>Invoice No.</th>
-                <th style={{ padding: '8px 10px', textAlign: 'left', fontWeight: 700, color: 'var(--text-secondary)' }}>Date</th>
-                <th style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700, color: 'var(--text-secondary)' }}>Amount</th>
-                <th style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700, color: 'var(--text-secondary)' }}>Balance Due</th>
+                <th style={{ padding: '8px 8px', textAlign: 'left', fontWeight: 700, color: 'var(--text-secondary)' }}>Invoice No.</th>
+                <th style={{ padding: '8px 8px', textAlign: 'left', fontWeight: 700, color: 'var(--text-secondary)' }}>Date</th>
+                <th style={{ padding: '8px 8px', textAlign: 'right', fontWeight: 700, color: 'var(--text-secondary)' }}>Bill Amt</th>
+                <th style={{ padding: '8px 8px', textAlign: 'right', fontWeight: 700, color: 'var(--text-secondary)' }}>Recvd Amt</th>
+                <th style={{ padding: '8px 8px', textAlign: 'right', fontWeight: 700, color: 'var(--text-secondary)' }}>Pending Amt</th>
               </tr>
             </thead>
             <tbody>
-              {invoices.map((inv: any, i: number) => (
-                <tr key={inv.id} style={{ borderBottom: '1px solid var(--border)', background: i % 2 === 0 ? 'transparent' : 'var(--bg-elevated)' }}>
-                  <td style={{ padding: '8px 10px', fontWeight: 600 }}>{inv.invoice_number}</td>
-                  <td style={{ padding: '8px 10px', color: 'var(--text-muted)' }}>{formatDateShort(inv.invoice_date)}</td>
-                  <td style={{ padding: '8px 10px', textAlign: 'right' }}>{formatCurrency(inv.amount)}</td>
-                  <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700, color: 'var(--warning)' }}>{formatCurrency(inv.balance_due)}</td>
-                </tr>
-              ))}
+              {sortedInvoices.map((inv: any, i: number) => {
+                const billAmt = Number(inv.amount || 0);
+                const pendingAmt = Number(inv.balance_due || 0);
+                const recvdAmt = Math.max(0, billAmt - pendingAmt);
+                return (
+                  <tr key={inv.id} style={{ borderBottom: '1px solid var(--border)', background: i % 2 === 0 ? 'transparent' : 'var(--bg-elevated)' }}>
+                    <td style={{ padding: '8px 8px', fontWeight: 600 }}>{inv.invoice_number}</td>
+                    <td style={{ padding: '8px 8px', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{formatDateShort(inv.invoice_date)}</td>
+                    <td style={{ padding: '8px 8px', textAlign: 'right' }}>{formatCurrency(billAmt)}</td>
+                    <td style={{ padding: '8px 8px', textAlign: 'right', color: recvdAmt > 0 ? 'var(--success)' : 'var(--text-muted)' }}>{formatCurrency(recvdAmt)}</td>
+                    <td style={{ padding: '8px 8px', textAlign: 'right', fontWeight: 700, color: 'var(--warning)' }}>{formatCurrency(pendingAmt)}</td>
+                  </tr>
+                );
+              })}
             </tbody>
+            <tfoot>
+              <tr style={{ borderTop: '2px solid var(--border)', background: 'var(--bg-elevated)', fontWeight: 700 }}>
+                <td colSpan={2} style={{ padding: '8px 8px' }}>Total ({sortedInvoices.length} bills)</td>
+                <td style={{ padding: '8px 8px', textAlign: 'right' }}>{formatCurrency(totalBillAmt)}</td>
+                <td style={{ padding: '8px 8px', textAlign: 'right', color: 'var(--success)' }}>{formatCurrency(totalRecvdAmt)}</td>
+                <td style={{ padding: '8px 8px', textAlign: 'right', color: 'var(--warning)' }}>{formatCurrency(totalBills)}</td>
+              </tr>
+            </tfoot>
           </table>
         </div>
 
         {/* Totals */}
         <div style={{ background: 'var(--bg-elevated)', borderRadius: 12, padding: '12px 16px', marginBottom: 20 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
-            <span style={{ color: 'var(--text-secondary)' }}>Total Bills Due</span>
+            <span style={{ color: 'var(--text-secondary)' }}>Total Pending Bills</span>
             <span style={{ fontWeight: 600 }}>{formatCurrency(totalBills)}</span>
           </div>
           {unallocated > 0 && (
@@ -812,8 +843,17 @@ function StatementPreviewModal({
         </div>
 
         {/* Actions */}
-        <div style={{ display: 'flex', gap: 10 }}>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <button className="btn btn-secondary" style={{ flex: 1 }} onClick={onClose}>Close</button>
+          {hasUnallocated && onSettleBills && (
+            <button
+              className="btn"
+              style={{ flex: 1, background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)', border: '1px solid rgba(16, 185, 129, 0.35)', fontWeight: 700 }}
+              onClick={onSettleBills}
+            >
+              ✓ Settle Bills
+            </button>
+          )}
           <button
             className="btn btn-primary"
             style={{ flex: 1 }}

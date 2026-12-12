@@ -187,22 +187,31 @@ export async function generateAndSharePartyStatement(party: any, unpaidInvoices:
   if (party.billing_city) doc.text(`City: ${party.billing_city}`, 14, 52);
   if (party.agent_name) doc.text(`Agent: ${party.agent_name}`, 14, 57);
 
-  // Unpaid invoices table
-  const rows = unpaidInvoices.map((inv: any) => [
-    inv.invoice_number,
-    new Date(inv.invoice_date).toLocaleDateString('en-IN'),
-    inv.due_date ? new Date(inv.due_date).toLocaleDateString('en-IN') : '-',
-    `Rs. ${Number(inv.amount).toFixed(2)}`,
-    `Rs. ${Number(inv.balance_due).toFixed(2)}`,
-  ]);
+  // Unpaid invoices table (old-to-new)
+  const sortedInvoices = [...unpaidInvoices].sort(
+    (a: any, b: any) =>
+      new Date(a.invoice_date).getTime() - new Date(b.invoice_date).getTime() || Number(a.id) - Number(b.id)
+  );
+  const rows = sortedInvoices.map((inv: any) => {
+    const billAmt = Number(inv.amount || 0);
+    const pendingAmt = Number(inv.balance_due || 0);
+    const recvdAmt = Math.max(0, billAmt - pendingAmt);
+    return [
+      inv.invoice_number,
+      new Date(inv.invoice_date).toLocaleDateString('en-IN'),
+      `Rs. ${billAmt.toFixed(2)}`,
+      `Rs. ${recvdAmt.toFixed(2)}`,
+      `Rs. ${pendingAmt.toFixed(2)}`,
+    ];
+  });
 
-  const totalOutstanding = unpaidInvoices.reduce((s: number, i: any) => s + Number(i.balance_due), 0);
+  const totalOutstanding = sortedInvoices.reduce((s: number, i: any) => s + Number(i.balance_due), 0);
   const netPayable = totalOutstanding - unallocatedBalance + journalBalance;
 
   let foot: any[] = [];
   
   if (unallocatedBalance > 0 || journalBalance !== 0) {
-    foot.push(['', '', '', 'Total Invoices Due:', `Rs. ${totalOutstanding.toFixed(2)}`]);
+    foot.push(['', '', '', 'Total Pending Bills:', `Rs. ${totalOutstanding.toFixed(2)}`]);
     if (unallocatedBalance > 0) {
       foot.push(['', '', '', 'Advance (Unallocated):', `Rs. ${unallocatedBalance.toFixed(2)}`]);
     }
@@ -211,12 +220,12 @@ export async function generateAndSharePartyStatement(party: any, unpaidInvoices:
     }
     foot.push(['', '', '', 'Net Payable:', `Rs. ${netPayable.toFixed(2)}`]);
   } else {
-    foot = [['', '', '', 'Total Outstanding:', `Rs. ${totalOutstanding.toFixed(2)}`]];
+    foot = [['', '', '', 'Total Pending Bills:', `Rs. ${totalOutstanding.toFixed(2)}`]];
   }
 
   autoTable(doc, {
     startY: 65,
-    head: [['Invoice No.', 'Invoice Date', 'Due Date', 'Amount', 'Balance Due']],
+    head: [['Invoice No.', 'Invoice Date', 'Bill Amt', 'Recvd Amt', 'Pending Amt']],
     body: rows,
     foot: foot,
     theme: 'striped',

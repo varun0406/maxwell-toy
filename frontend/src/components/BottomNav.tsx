@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Home, Users, FileText, CreditCard, BookOpen, Plus, ShoppingCart, BookMarked, ArrowDownToLine, Tag, Truck } from 'lucide-react';
+import { Home, Users, FileText, CreditCard, Plus, ShoppingCart, BookMarked, ArrowDownToLine, Tag, Truck } from 'lucide-react';
 
 const TABS = [
   { path: '/home',           icon: Home,         label: 'Home'      },
@@ -8,7 +8,6 @@ const TABS = [
   { path: '/challans',       icon: Truck,         label: 'Challans'  },
   { path: '/payments',       icon: CreditCard,    label: 'Receipts'  },
   { path: '/purchases',      icon: ShoppingCart,  label: 'Purchases' },
-  { path: '/chart-of-accounts', icon: BookOpen,   label: 'Accounts' },
   { path: '/analytics',      icon: BookMarked,    label: 'Reports'  },
 ];
 

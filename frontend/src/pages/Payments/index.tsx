@@ -147,7 +147,7 @@ export function PaymentsList() {
                     <p className="financial-value" style={{ color: 'var(--success)' }}>
                       +{formatCurrency(p.amount)}
                     </p>
-                    {p.note && (
+                    {p.note && !String(p.note).startsWith('BUSY:') && (
                       <p className="financial-sub" style={{ fontStyle: 'italic', marginTop: 4 }}>
                         "{p.note}"
                       </p>

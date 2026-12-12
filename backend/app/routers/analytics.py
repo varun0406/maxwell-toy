@@ -84,10 +84,13 @@ def dashboard_summary(
     total_outstanding = row.total_invoiced + row.total_journal - row.total_collected
 
     # Recent payments
+    from sqlalchemy.orm import joinedload
     payments = (
         db.query(models.Payment)
+        .options(joinedload(models.Payment.party))
         .filter(models.Payment.is_deleted == False)
         .order_by(models.Payment.payment_date.desc(), models.Payment.id.desc())
+        .limit(30)
         .all()
     )
 
