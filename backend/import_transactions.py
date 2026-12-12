@@ -1,5 +1,6 @@
 import os
 import sys
+import glob
 import argparse
 import hashlib
 import json
@@ -7,7 +8,7 @@ import xml.etree.ElementTree as ET
 from decimal import Decimal
 from datetime import datetime
 from itertools import chain
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from app.models import Party, Invoice, InvoiceItem, Payment, PaymentAllocation, JournalEntry, AccountMaster
@@ -37,6 +38,76 @@ def source_identity(element, voucher_type, file_path):
     payload = ET.tostring(element, encoding="utf-8")
     digest = hashlib.sha256(payload).hexdigest()[:24]
     return f"BUSY:{os.path.basename(file_path)}:{voucher_type}:{digest}"
+
+
+def find_existing_journal(session, identity_prefix):
+    """Match a JournalEntry stored with either exact identity or 'identity | details'."""
+    return session.query(JournalEntry).filter(
+        or_(
+            JournalEntry.description == identity_prefix,
+            JournalEntry.description.like(f"{identity_prefix} | %"),
+        )
+    ).first()
+
+
+def discover_dat_files():
+    """Find .DAT files in the current directory and parent directory."""
+    candidates = []
+    seen = set()
+    for pattern in ("*.DAT", "*.dat", "../*.DAT", "../*.dat"):
+        for path in sorted(glob.glob(pattern)):
+            abs_path = os.path.abspath(path)
+            if abs_path not in seen:
+                seen.add(abs_path)
+                candidates.append(path)
+    return candidates
+
+
+def choose_files_interactively():
+    """Prompt the user to pick transaction .DAT files and a master .DAT file."""
+    candidates = discover_dat_files()
+    if not candidates:
+        raise FileNotFoundError("No .DAT files found in current or parent directory.")
+
+    print("\nAvailable .DAT files:")
+    for idx, path in enumerate(candidates, start=1):
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        tag = " [MASTER]" if "master" in os.path.basename(path).lower() else ""
+        print(f"  {idx}. {path} ({size_mb:.2f} MB){tag}")
+
+    raw_tx = input(
+        "\nEnter transaction file numbers in chronological order (e.g. 1,2,3): "
+    ).strip()
+    if not raw_tx:
+        raise ValueError("No transaction files selected.")
+
+    selected_files = []
+    for part in raw_tx.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        idx = int(part)
+        if idx < 1 or idx > len(candidates):
+            raise ValueError(f"Invalid file number: {idx}")
+        selected_files.append(candidates[idx - 1])
+
+    default_master = next(
+        (i for i, p in enumerate(candidates, start=1) if "master" in os.path.basename(p).lower()),
+        None,
+    )
+    prompt_suffix = f" [default {default_master}, or 0 to skip]" if default_master else " [or 0 to skip]"
+    raw_master = input(f"Enter master .DAT file number{prompt_suffix}: ").strip()
+    if not raw_master:
+        master_file = candidates[default_master - 1] if default_master else None
+    elif raw_master == "0":
+        master_file = None
+    else:
+        m_idx = int(raw_master)
+        if m_idx < 1 or m_idx > len(candidates):
+            raise ValueError(f"Invalid master file number: {m_idx}")
+        master_file = candidates[m_idx - 1]
+
+    return selected_files, master_file
 
 # ============================================================================
 # MASTER ACCOUNT CACHE
@@ -332,30 +403,40 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
                 payment_mode = 'bank'
                 break
             
+        # Calculate total net contra discount respecting AmountType (1 = Debit/expense, 2 = Credit/reversal)
+        total_contra = Decimal('0')
+        for c in contra_entries:
+            if c.get('amt_type') == '2':
+                total_contra -= c['amt']
+            else:
+                total_contra += c['amt']
+
+        positive_debtors = [d for d in debtor_entries if d['amt'] > 0]
+        total_debtor_amt = sum((d['amt'] for d in positive_debtors), Decimal('0'))
+
         # Process each debtor entry in this receipt
-        for deb in debtor_entries:
+        for idx_deb, deb in enumerate(positive_debtors):
             acc_det = deb['acc_det']
             party_name = deb['name']
             pay_amount = deb['amt']
-            
-            if pay_amount <= 0:
-                continue
-                
+
             party_id = get_or_create_party(party_name)
             if not party_id:
                 reject("Receipt", rcpt, "missing debtor party")
                 continue
 
-            # Calculate total discount (all contra entries in this receipt)
-            discount = Decimal('0')
-            for c in contra_entries:
-                discount += c['amt']
-            
+            if len(positive_debtors) == 1:
+                deb_discount = abs(total_contra)
+            elif total_debtor_amt > 0 and total_contra != 0:
+                deb_discount = (abs(total_contra) * pay_amount / total_debtor_amt).quantize(Decimal('0.01'))
+            else:
+                deb_discount = Decimal('0')
+
             payment = Payment(
                 party_id=party_id,
                 created_by=created_by,
                 amount=pay_amount,
-                discount_amount=abs(discount) if len(debtor_entries) == 1 else Decimal('0'),
+                discount_amount=deb_discount,
                 unallocated=pay_amount,
                 settled_amount=Decimal('0'),
                 payment_date=pay_date,
@@ -422,16 +503,20 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
         # These are TRACKING entries only — the customer's balance is already fully 
         # handled by the Receipt above. The contra journal records which master account 
         # absorbed the difference, without affecting the customer's outstanding.
-        if contra_entries and len(debtor_entries) == 1:
-            party_id = get_or_create_party(debtor_entries[0]['name'])
+        if contra_entries and positive_debtors:
+            primary_deb = positive_debtors[0]
+            party_id = get_or_create_party(primary_deb['name'])
             if party_id:
-                for c in contra_entries:
+                for idx_c, c in enumerate(contra_entries):
                     acct_id = get_or_create_account_master(session, c['name'], c['group'])
-                    
+                    contra_prefix = f"{identity}:CONTRA:{idx_c}"
+                    if find_existing_journal(session, contra_prefix):
+                        continue
+
                     # Amount = 0 (doesn't affect customer outstanding)
                     # The actual contra amount is stored for reporting via account_master aggregation
-                    contra_amt = abs(c['amt'])
-                    
+                    contra_amt = -abs(c['amt']) if c.get('amt_type') == '2' else abs(c['amt'])
+
                     j_entry = JournalEntry(
                         party_id=party_id,
                         account_id=acct_id,
@@ -439,7 +524,7 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
                         amount=Decimal('0'),  # Zero impact on customer balance
                         contra_amount=Decimal(str(contra_amt)),  # For master account reporting
                         entry_date=pay_date,
-                        description=f"Receipt Adj: {c['name']}"
+                        description=f"{contra_prefix} | Receipt Adj: {c['name']}"
                     )
                     session.add(j_entry)
                     contra_journals_added += 1
@@ -534,9 +619,8 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
                 acct_id = get_or_create_account_master(session, c['name'], c['group'])
                 contra_desc = f"Journal: {c['name']}"
                 
-            j_entry = session.query(JournalEntry).filter_by(
-                description=f"{source_identity(jrnl, voucher_type, file_path)}:{deb['code']}"
-            ).first()
+            journal_prefix = f"{source_identity(jrnl, voucher_type, file_path)}:{deb['code']}"
+            j_entry = find_existing_journal(session, journal_prefix)
             if not j_entry:
                 j_entry = JournalEntry(
                     party_id=party_id,
@@ -544,7 +628,7 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
                     created_by=created_by,
                     amount=amt,
                     entry_date=jrnl_date,
-                    description=f"{source_identity(jrnl, voucher_type, file_path)}:{deb['code']} | {contra_desc}"
+                    description=f"{journal_prefix} | {contra_desc}"
                 )
                 session.add(j_entry)
                 session.flush()
@@ -639,16 +723,15 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
             if amt_type == '2':
                 amt = -amt
                 
-            j_entry = session.query(JournalEntry).filter_by(
-                description=f"{source_identity(out_pay, 'Payment', file_path)}:{acc_code}"
-            ).first()
+            pay_prefix = f"{source_identity(out_pay, 'Payment', file_path)}:{acc_code}"
+            j_entry = find_existing_journal(session, pay_prefix)
             if not j_entry:
                 j_entry = JournalEntry(
                     party_id=party_id,
                     created_by=created_by,
                     amount=amt,
                     entry_date=pay_date,
-                    description=f"{source_identity(out_pay, 'Payment', file_path)}:{acc_code} | Imported Outgoing Payment"
+                    description=f"{pay_prefix} | Imported Outgoing Payment"
                 )
                 session.add(j_entry)
                 session.flush()
@@ -721,9 +804,7 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
             continue
 
         identity = source_identity(sr, "SaleReturn", file_path)
-        j_entry = session.query(JournalEntry).filter_by(
-            description=identity
-        ).first()
+        j_entry = find_existing_journal(session, identity)
         if not j_entry:
             j_entry = JournalEntry(
                 party_id=party_id,
@@ -789,50 +870,74 @@ def import_transactions(file_path, session, created_by=1, report_path=None, comm
             json.dump(report, output, indent=2, default=str)
     return report
 
-def calculate_busy_balances(files, session, report_path=None, tolerance=Decimal('0.01')):
+def calculate_busy_balances(files, session, master_file=None, report_path=None, tolerance=Decimal('0.01')):
     from app.models import Party
-    import glob
     print("\n--- Reconciling Constructed Balances Against BUSY Master ---")
-    
-    master_files = glob.glob('../*master*.DAT')
-    
+
+    if not master_file:
+        master_candidates = sorted(set(glob.glob('*master*.DAT') + glob.glob('../*master*.DAT')))
+        master_file = master_candidates[0] if master_candidates else None
+
     party_balances = {}
-    if master_files:
-        master_file = master_files[0]
+    if master_file:
         print(f"Reading closing balances from: {master_file}")
         try:
             tree = ET.parse(master_file)
             root = tree.getroot()
             for acc in root.findall('.//Accounts/Account'):
+                parent_group = ' '.join((acc.findtext('ParentGroup') or '').split())
+                if parent_group and parent_group != 'Sundry Debtors':
+                    continue
                 raw_name = acc.findtext('Name') or ''
                 name = ' '.join(raw_name.split())
                 if name:
-                    # In BUSY, negative OPBal for Sundry Debtors means Debit (Due from customer)
-                    opbal_str = acc.findtext('OPBal')
-                    if opbal_str:
-                        amt = -Decimal(opbal_str)
-                        party_balances[name] = amt
+                    # In BUSY, negative OPBal for Sundry Debtors means Debit (Due from customer);
+                    # accounts with 0 balance omit <OPBal>, so default to '0'.
+                    opbal_str = acc.findtext('OPBal') or '0'
+                    amt = -Decimal(opbal_str)
+                    party_balances[name] = amt
         except Exception as e:
             print(f"Failed to parse master file: {e}")
+    else:
+        print("No master .DAT file provided or found; skipping master comparison.")
 
     parties = session.query(Party).all()
+    db_party_names = set()
     differences = []
     informational = []
+    bill_warnings = []
     total_constructed = Decimal('0')
     total_busy = Decimal('0')
+
     for p in parties:
         bname = ' '.join(p.name.split())
+        db_party_names.add(bname)
         busy_balance = party_balances.get(bname)
         invoice_total = session.query(func.coalesce(func.sum(Invoice.amount), 0)).filter(
+            Invoice.party_id == p.id, Invoice.is_deleted == False
+        ).scalar()
+        invoice_due_total = session.query(func.coalesce(func.sum(Invoice.balance_due), 0)).filter(
             Invoice.party_id == p.id, Invoice.is_deleted == False
         ).scalar()
         payment_total = session.query(func.coalesce(func.sum(Payment.amount), 0)).filter(
             Payment.party_id == p.id, Payment.is_deleted == False
         ).scalar()
+        payment_unalloc_total = session.query(func.coalesce(func.sum(Payment.unallocated), 0)).filter(
+            Payment.party_id == p.id, Payment.is_deleted == False
+        ).scalar()
         journal_total = session.query(func.coalesce(func.sum(JournalEntry.amount), 0)).filter(
             JournalEntry.party_id == p.id, JournalEntry.is_deleted == False
         ).scalar()
+
         constructed_balance = Decimal(str(invoice_total or 0)) + Decimal(str(journal_total or 0)) - Decimal(str(payment_total or 0))
+        bill_balance = Decimal(str(invoice_due_total or 0)) - Decimal(str(payment_unalloc_total or 0))
+        if abs(constructed_balance - bill_balance) > tolerance:
+            bill_warnings.append({
+                'party': p.name,
+                'constructed_balance': str(constructed_balance),
+                'bill_balance': str(bill_balance),
+                'difference': str(bill_balance - constructed_balance),
+            })
 
         if busy_balance is None:
             missing_record = {
@@ -861,15 +966,36 @@ def calculate_busy_balances(files, session, report_path=None, tolerance=Decimal(
                 'status': 'MISMATCH',
             })
 
+    # Two-way check: Sundry Debtors in master missing from DB
+    for m_name, m_bal in party_balances.items():
+        if m_name in db_party_names:
+            continue
+        total_busy += m_bal
+        missing_db_record = {
+            'party': m_name,
+            'constructed_balance': '0',
+            'busy_closing_balance': str(m_bal),
+            'difference': str(-m_bal),
+            'status': 'MISSING_IN_DB',
+        }
+        if abs(m_bal) > tolerance:
+            differences.append(missing_db_record)
+        else:
+            missing_db_record['status'] = 'MISSING_IN_DB_ZERO_BALANCE'
+            informational.append(missing_db_record)
+
     report = {
+        'master_file': master_file,
         'total_constructed': str(total_constructed),
         'total_busy_closing': str(total_busy),
         'total_difference': str(total_constructed - total_busy),
         'mismatch_count': len(differences),
         'informational_count': len(informational),
+        'bill_warning_count': len(bill_warnings),
         'tolerance': str(tolerance),
         'differences': differences,
         'informational': informational,
+        'bill_reconciliation_warnings': bill_warnings,
     }
     if report_path:
         with open(report_path, 'w', encoding='utf-8') as output:
@@ -878,27 +1004,38 @@ def calculate_busy_balances(files, session, report_path=None, tolerance=Decimal(
     print(f"BUSY master total: {total_busy:,.2f}")
     print(f"Difference: {total_constructed - total_busy:,.2f}")
     print(f"Parties requiring review: {len(differences)}")
+    if bill_warnings:
+        print(f"Bill-by-bill vs net balance notes: {len(bill_warnings)} parties")
     return report
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Import BUSY transactions with validation and rejection reporting.')
-    parser.add_argument('files', nargs='+')
+    parser.add_argument('files', nargs='*', help='Transaction .DAT files in chronological order. Omit or pass --choose to select interactively.')
+    parser.add_argument('--master', help='Path to BUSY master .DAT file for closing balance reconciliation.')
+    parser.add_argument('--choose', action='store_true', help='Interactively choose transaction and master .DAT files.')
     parser.add_argument('--created-by', type=int, default=1)
     parser.add_argument('--report', help='Write a JSON report to this path.')
     parser.add_argument('--reconciliation-report', help='Write the constructed-vs-BUSY report to this path.')
     parser.add_argument('--allow-mismatch', action='store_true', help='Commit despite reconciliation differences.')
     args = parser.parse_args()
-        
+
+    selected_files = list(args.files)
+    master_file = args.master
+    if args.choose or not selected_files:
+        selected_files, chosen_master = choose_files_interactively()
+        if not master_file:
+            master_file = chosen_master
+
     session = SessionLocal()
     reports = []
     try:
-        for f in args.files:
+        for f in selected_files:
             reports.append(import_transactions(
                 f, session, created_by=args.created_by, report_path=args.report, commit=False
             ))
-        
+
         reconciliation = calculate_busy_balances(
-            args.files, session, report_path=args.reconciliation_report
+            selected_files, session, master_file=master_file, report_path=args.reconciliation_report
         )
         if args.report:
             combined_report = {

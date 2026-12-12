@@ -1,5 +1,6 @@
 import os
 import sys
+import glob
 import argparse
 import json
 import xml.etree.ElementTree as ET
@@ -15,7 +16,44 @@ def clean(value):
     return ' '.join((value or '').split()) or None
 
 
-def import_parties(file_path, created_by=1, address_groups=None, dry_run=False, report_path=None):
+def discover_dat_files():
+    """Find .DAT files in the current directory and parent directory."""
+    candidates = []
+    seen = set()
+    for pattern in ("*.DAT", "*.dat", "../*.DAT", "../*.dat"):
+        for path in sorted(glob.glob(pattern)):
+            abs_path = os.path.abspath(path)
+            if abs_path not in seen:
+                seen.add(abs_path)
+                candidates.append(path)
+    return candidates
+
+
+def choose_files_interactively():
+    """Prompt the user to pick master/account .DAT files."""
+    candidates = discover_dat_files()
+    if not candidates:
+        raise FileNotFoundError("No .DAT files found in current or parent directory.")
+    print("\nAvailable .DAT files:")
+    for idx, path in enumerate(candidates, start=1):
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        print(f"  {idx}. {path} ({size_mb:.2f} MB)")
+    raw = input("\nEnter file number(s) to import parties from (e.g. 1 or 1,2): ").strip()
+    if not raw:
+        raise ValueError("No files selected.")
+    selected = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        idx = int(part)
+        if idx < 1 or idx > len(candidates):
+            raise ValueError(f"Invalid file number: {idx}")
+        selected.append(candidates[idx - 1])
+    return selected
+
+
+def import_parties(file_path, created_by=1, address_groups=None, dry_run=False, report_path=None, skip_opening_balances=False):
     print(f"Reading {file_path}...")
     
     # Check if the file starts with a root tag. If it's just a sequence of <Account> tags,
@@ -176,6 +214,9 @@ def import_parties(file_path, created_by=1, address_groups=None, dry_run=False, 
             party_record = new_party
             added_count += 1
             
+        if skip_opening_balances:
+            continue
+
         # Handle Opening Balance
         op_bal_str = account.findtext('OPBal', '0')
         try:
@@ -234,11 +275,12 @@ def import_parties(file_path, created_by=1, address_groups=None, dry_run=False, 
             ).first()
 
             if not existing_je:
-                # BUSY stores debtor OPBal as negative; negate so positive = amount owed to us
+                # BUSY stores debtor OPBal as negative (owed to us) and credit/advance as positive;
+                # negate op_bal so positive = amount owed to us, negative = advance/credit.
                 session.add(JournalEntry(
                     party_id=party_record.id,
                     created_by=created_by,
-                    amount=abs(op_bal),
+                    amount=-op_bal,
                     entry_date=datetime(2026, 4, 1, tzinfo=timezone.utc),
                     description='Opening Balance'
                 ))
@@ -267,7 +309,9 @@ if __name__ == "__main__":
     # BUSY.DAT (current year) should come FIRST so its data takes priority.
     # BUSY 25-26.DAT (last year) fills in any parties that were active last year.
     parser = argparse.ArgumentParser(description='Import BUSY master parties and supplier addresses.')
-    parser.add_argument('files', nargs='*', default=['../BUSY.DAT'])
+    parser.add_argument('files', nargs='*', help='Master .DAT files. Omit or pass --choose to select interactively.')
+    parser.add_argument('--choose', action='store_true', help='Interactively choose .DAT files.')
+    parser.add_argument('--skip-opening-balances', action='store_true', help='Import party/address metadata only without creating Opening Balance invoices/journals.')
     parser.add_argument('--created-by', type=int, default=1)
     parser.add_argument('--address-group', action='append', dest='address_groups',
                         help='Account ParentGroup to import into address_book. Repeatable; '
@@ -275,7 +319,10 @@ if __name__ == "__main__":
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--report', help='Write a JSON import report to this path.')
     args = parser.parse_args()
-    files = args.files
+    files = list(args.files)
+    if args.choose or not files:
+        files = choose_files_interactively()
     for f in files:
         import_parties(f, created_by=args.created_by, address_groups=args.address_groups,
-                       dry_run=args.dry_run, report_path=args.report)
+                       dry_run=args.dry_run, report_path=args.report,
+                       skip_opening_balances=args.skip_opening_balances)

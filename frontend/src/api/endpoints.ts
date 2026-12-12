@@ -27,9 +27,12 @@ export const partiesApi = {
   delete: (id: number) => api.delete(`/parties/${id}`),
   ledger: (id: number, fromDate?: string, toDate?: string) => 
     api.get(`/parties/${id}/ledger`, { params: { ...(fromDate ? { from_date: fromDate } : {}), ...(toDate ? { to_date: toDate } : {}) } }),
-  addJournalEntry: (id: number, data: { amount: number; entry_date: string; description: string; account_id?: number }) =>
+  addJournalEntry: (id: number, data: { amount: number; entry_date: string; description: string; account_id?: number; invoice_id?: number }) =>
     api.post(`/parties/${id}/journal`, data),
-  deleteJournalEntry: (journalId: number) => api.delete(`/journal/${journalId}`),
+  deleteJournalEntry: (journalId: number) => api.delete(`/parties/journal/${journalId}`),
+  unallocatedCredits: (id: number) => api.get(`/parties/${id}/unallocated-credits`),
+  allocateJournal: (journalId: number, allocations: { invoice_id: number; allocated_amount: number }[]) =>
+    api.post(`/parties/journal/${journalId}/allocate`, allocations),
   itemRates: (id: number) => api.get(`/parties/${id}/item-rates`),
   itemHistory: (id: number, itemName: string) => api.get(`/parties/${id}/item-rates/${encodeURIComponent(itemName)}`),
 };

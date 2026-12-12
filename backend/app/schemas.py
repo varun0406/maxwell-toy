@@ -292,6 +292,7 @@ class JournalEntryCreate(BaseModel):
     amount: Decimal
     entry_date: datetime
     account_id: Optional[int] = None
+    invoice_id: Optional[int] = None
     description: Optional[str] = None
 
 class JournalEntryOut(BaseModel):

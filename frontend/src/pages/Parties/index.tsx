@@ -258,14 +258,22 @@ export function PartyDetail() {
     queryFn: () => paymentsApi.list(Number(id), undefined, 0, 1000).then(r => r.data.items)
   });
 
+  const { data: unallocatedCredits = [] } = useQuery({
+    queryKey: ['unallocated-credits', id],
+    queryFn: () => partiesApi.unallocatedCredits(Number(id)).then(r => r.data),
+    enabled: !!id,
+  });
+
   const { data: invoicesTab = [] } = useQuery({
     queryKey: ['invoices-tab', id],
     queryFn: () => invoicesApi.list(Number(id), undefined, undefined, 0, 1000).then(r => r.data.items),
     enabled: tab === 'invoices',
   });
   
-  const hasUnallocated = payments.some((p: any) => p.unallocated > 0);
-  const totalUnallocated = payments.reduce((sum: number, p: any) => sum + Number(p.unallocated), 0);
+  const hasUnallocated = payments.some((p: any) => p.unallocated > 0) || unallocatedCredits.length > 0;
+  const totalUnallocated =
+    payments.reduce((sum: number, p: any) => sum + Number(p.unallocated), 0) +
+    unallocatedCredits.reduce((sum: number, c: any) => sum + Number(c.unallocated), 0);
 
   const downloadPartyExport = async (kind: 'party' | 'bills' | 'payments') => {
     const requests = {
@@ -657,6 +665,7 @@ export function PartyDetail() {
             partyId={Number(id)} 
             onClose={() => setShowAllocateModal(false)} 
             payments={payments.filter((p: any) => p.unallocated > 0)}
+            credits={unallocatedCredits}
           />
       )}
 
@@ -819,9 +828,29 @@ function StatementPreviewModal({
 }
 
 // ── Allocate On-Account Modal ───────────────────────────────────────────────
-function AllocateOnAccountModal({ partyId, payments, onClose }: { partyId: number, payments: any[], onClose: () => void }) {
+function AllocateOnAccountModal({ partyId, payments, credits = [], onClose }: { partyId: number, payments: any[], credits?: any[], onClose: () => void }) {
     const qc = useQueryClient();
-    const [selectedPaymentId, setSelectedPaymentId] = useState<number | null>(payments[0]?.id || null);
+    const sources = [
+      ...payments.map((p: any) => ({
+        key: `payment:${p.id}`,
+        kind: 'payment' as const,
+        id: p.id,
+        unallocated: Number(p.unallocated),
+        label: `PMT-${String(p.id).padStart(4, '0')} — Avail: ${formatCurrency(p.unallocated)}`,
+      })),
+      ...credits.map((c: any) => {
+        const desc = (c.description || 'Credit Note / Sale Return').split(' | ').pop();
+        return {
+          key: `journal:${c.id}`,
+          kind: 'journal' as const,
+          id: c.id,
+          unallocated: Number(c.unallocated),
+          label: `CR-${String(c.id).padStart(4, '0')} (${desc}) — Avail: ${formatCurrency(c.unallocated)}`,
+        };
+      }),
+    ];
+
+    const [selectedKey, setSelectedKey] = useState<string>(sources[0]?.key || '');
     const [allocations, setAllocations] = useState<{ [invoiceId: number]: number }>({});
     const [draftAllocations, setDraftAllocations] = useState<{ [invoiceId: number]: string }>({});
     const [loading, setLoading] = useState(false);
@@ -832,8 +861,8 @@ function AllocateOnAccountModal({ partyId, payments, onClose }: { partyId: numbe
       queryFn: () => invoicesApi.list(partyId, true, undefined, 0, 1000).then(r => r.data.items.sort((a: any, b: any) => new Date(a.invoice_date).getTime() - new Date(b.invoice_date).getTime())),
     });
     
-    const selectedPayment = payments.find(p => p.id === selectedPaymentId);
-    const availableAmount = selectedPayment ? Number(selectedPayment.unallocated) : 0;
+    const selectedSource = sources.find(s => s.key === selectedKey);
+    const availableAmount = selectedSource ? selectedSource.unallocated : 0;
     const totalAllocated = Object.values(allocations).reduce((sum, val) => sum + (val || 0), 0);
     const remainingToAllocate = availableAmount - totalAllocated;
     
@@ -846,7 +875,7 @@ function AllocateOnAccountModal({ partyId, payments, onClose }: { partyId: numbe
     
     const onSubmit = async () => {
         if (loading) return;
-        if (!selectedPaymentId) return;
+        if (!selectedSource) return;
         if (remainingToAllocate < 0) {
             setErr("Allocations exceed available balance.");
             return;
@@ -876,7 +905,11 @@ function AllocateOnAccountModal({ partyId, payments, onClose }: { partyId: numbe
                   allocated_amount: amount
               }));
               
-            await paymentsApi.allocate(selectedPaymentId, payload);
+            if (selectedSource.kind === 'payment') {
+              await paymentsApi.allocate(selectedSource.id, payload);
+            } else {
+              await partiesApi.allocateJournal(selectedSource.id, payload);
+            }
             qc.invalidateQueries();
             onClose();
         } catch (e: any) {
@@ -895,21 +928,21 @@ function AllocateOnAccountModal({ partyId, payments, onClose }: { partyId: numbe
             
             <div style={{ flex: 1, overflowY: 'auto', paddingRight: 8, paddingBottom: 16 }}>
                 <div className="form-group">
-                    <label className="form-label">Select Payment</label>
+                    <label className="form-label">Select Payment or Credit / Sale Return</label>
                     <select 
                         className="form-select" 
-                        value={selectedPaymentId || ''} 
-                        onChange={(e) => { setSelectedPaymentId(Number(e.target.value)); setAllocations({}); }}
+                        value={selectedKey} 
+                        onChange={(e) => { setSelectedKey(e.target.value); setAllocations({}); setDraftAllocations({}); }}
                     >
-                        {payments.map(p => (
-                            <option key={p.id} value={p.id}>
-                                PMT-{String(p.id).padStart(4, '0')} — Avail: {formatCurrency(p.unallocated)}
+                        {sources.map(s => (
+                            <option key={s.key} value={s.key}>
+                                {s.label}
                             </option>
                         ))}
                     </select>
                 </div>
                 
-                {selectedPayment && (
+                {selectedSource && (
                     <div style={{ background: 'var(--bg-elevated)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)', padding: 14, marginBottom: 20 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
                         <p style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>
@@ -1220,16 +1253,27 @@ function EditPartyModal({ party, onClose, onSuccess }: { party: any; onClose: ()
 // ── Journal Entry Modal ──────────────────────────────────────────────────────────
 function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClose: () => void; onSuccess: () => void }) {
   const { data: accounts } = useQuery({ queryKey: ['accounts'], queryFn: () => accountsApi.list(), select: r => r.data });
+  const { data: partyInvoices = [] } = useQuery({
+    queryKey: ['party-invoices-for-journal', partyId],
+    queryFn: () => invoicesApi.list(partyId, false, undefined, 0, 500).then(r => r.data.items),
+  });
 
   const [form, setForm] = useState({
     amount: '',
     entry_date: new Date().toISOString().split('T')[0],
     description: '',
     type: 'charge', // charge = positive, discount = negative
-    account_id: ''
+    account_id: '',
+    invoice_id: '',
   });
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
+
+  const availableInvoices = form.type === 'discount'
+    ? partyInvoices.filter((inv: any) => Number(inv.balance_due) > 0)
+    : partyInvoices;
+
+  const selectedInvoice = partyInvoices.find((inv: any) => inv.id === Number(form.invoice_id));
 
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => 
     setForm(f => ({ ...f, [k]: e.target.value }));
@@ -1237,6 +1281,10 @@ function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClos
   const onSubmit = async () => {
     if (loading) return;
     if (!form.amount || Number(form.amount) <= 0) { setErr('Amount must be > 0'); return; }
+    if (form.type === 'discount' && selectedInvoice && Number(form.amount) > Number(selectedInvoice.balance_due)) {
+      setErr(`Discount cannot exceed selected bill balance due (${formatCurrency(selectedInvoice.balance_due)})`);
+      return;
+    }
     setLoading(true); setErr('');
     try {
       const finalAmount = form.type === 'charge' ? Number(form.amount) : -Number(form.amount);
@@ -1244,11 +1292,12 @@ function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClos
         amount: finalAmount,
         entry_date: new Date(form.entry_date).toISOString(),
         account_id: form.account_id ? Number(form.account_id) : undefined,
+        invoice_id: form.invoice_id ? Number(form.invoice_id) : undefined,
         description: form.description
       });
       onSuccess();
-    } catch {
-      setErr('Failed to save journal entry');
+    } catch (e: any) {
+      setErr(e?.response?.data?.detail || 'Failed to save journal entry');
     } finally { setLoading(false); }
   };
 
@@ -1268,20 +1317,41 @@ function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClos
               <button 
                 className="btn" 
                 style={{ flex: 1, padding: '10px 0', border: form.type === 'charge' ? '2px solid var(--warning)' : '1px solid var(--border)', background: form.type === 'charge' ? 'rgba(251,191,36,0.1)' : 'transparent', color: form.type === 'charge' ? 'var(--warning)' : 'var(--text-muted)' }}
-                onClick={() => setForm({ ...form, type: 'charge' })}
+                onClick={() => setForm({ ...form, type: 'charge', invoice_id: '' })}
               >
                 Charge (+)
               </button>
               <button 
                 className="btn" 
                 style={{ flex: 1, padding: '10px 0', border: form.type === 'discount' ? '2px solid var(--success)' : '1px solid var(--border)', background: form.type === 'discount' ? 'rgba(34,211,165,0.1)' : 'transparent', color: form.type === 'discount' ? 'var(--success)' : 'var(--text-muted)' }}
-                onClick={() => setForm({ ...form, type: 'discount' })}
+                onClick={() => setForm({ ...form, type: 'discount', invoice_id: '' })}
               >
                 Discount (-)
               </button>
             </div>
             <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>
               {form.type === 'charge' ? 'Increases the party\'s due amount.' : 'Decreases the party\'s due amount.'}
+            </p>
+          </div>
+
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label">
+              Link to Bill / Invoice (Optional)
+            </label>
+            <select className="form-select" value={form.invoice_id} onChange={set('invoice_id')}>
+              <option value="">-- General / On Account (No specific bill) --</option>
+              {availableInvoices.map((inv: any) => (
+                <option key={inv.id} value={inv.id}>
+                  {inv.invoice_number} · {formatDateShort(inv.invoice_date)} · Due: {formatCurrency(inv.balance_due)} (Total: {formatCurrency(inv.amount)})
+                </option>
+              ))}
+            </select>
+            <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+              {form.invoice_id
+                ? (form.type === 'discount'
+                    ? 'Will reduce the selected bill\'s Balance Due directly.'
+                    : 'Will increase the selected bill\'s Balance Due directly.')
+                : 'Applies to party ledger without changing a specific bill.'}
             </p>
           </div>
 

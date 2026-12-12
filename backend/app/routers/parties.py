@@ -1,7 +1,8 @@
 from typing import List, Optional
 from datetime import date
+from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import text
+from sqlalchemy import text, func
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
@@ -390,17 +391,57 @@ def create_journal_entry(
     db: Session = Depends(get_db),
 ):
     party = _get_party_or_404(party_id, db)
+    amt = Decimal(str(entry_in.amount))
+
+    linked_invoice = None
+    if entry_in.invoice_id is not None:
+        linked_invoice = (
+            db.query(models.Invoice)
+            .filter(
+                models.Invoice.id == entry_in.invoice_id,
+                models.Invoice.party_id == party.id,
+                models.Invoice.is_deleted == False,
+            )
+            .first()
+        )
+        if not linked_invoice:
+            raise HTTPException(status_code=404, detail="Linked invoice not found for this party")
+        if amt < 0 and abs(amt) > Decimal(str(linked_invoice.balance_due)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Discount amount ({abs(amt)}) exceeds invoice balance due ({linked_invoice.balance_due})",
+            )
 
     db_entry = models.JournalEntry(
         party_id=party.id,
         created_by=current_user.id,
-        amount=entry_in.amount,
-        contra_amount=abs(entry_in.amount),
+        amount=amt,
+        contra_amount=abs(amt),
         account_id=entry_in.account_id,
         entry_date=entry_in.entry_date,
         description=entry_in.description,
     )
     db.add(db_entry)
+    db.flush()
+
+    if linked_invoice is not None and amt != 0:
+        abs_amt = abs(amt)
+        db.add(models.PaymentAllocation(
+            journal_id=db_entry.id,
+            invoice_id=linked_invoice.id,
+            allocated_amount=abs_amt,
+        ))
+        if amt < 0:
+            # Discount / Credit: reduces invoice balance_due
+            linked_invoice.balance_due = Decimal(str(linked_invoice.balance_due)) - abs_amt
+            if linked_invoice.balance_due <= 0:
+                linked_invoice.balance_due = Decimal("0")
+                linked_invoice.is_paid = True
+        else:
+            # Charge / Debit: increases invoice balance_due
+            linked_invoice.balance_due = Decimal(str(linked_invoice.balance_due)) + abs_amt
+            linked_invoice.is_paid = False
+
     db.commit()
     db.refresh(db_entry)
     
@@ -428,9 +469,140 @@ def delete_journal(
     if not jnl:
         raise HTTPException(status_code=404, detail="Journal entry not found")
 
+    # Reverse any bill allocations linked to this journal entry
+    allocs = (
+        db.query(models.PaymentAllocation)
+        .filter(models.PaymentAllocation.journal_id == jnl.id)
+        .all()
+    )
+    jnl_amt = Decimal(str(jnl.amount))
+    for alloc in allocs:
+        inv = db.query(models.Invoice).filter(models.Invoice.id == alloc.invoice_id).first()
+        if inv:
+            alloc_val = Decimal(str(alloc.allocated_amount))
+            if jnl_amt < 0:
+                inv.balance_due = Decimal(str(inv.balance_due)) + alloc_val
+                if inv.balance_due > 0:
+                    inv.is_paid = False
+            else:
+                inv.balance_due = max(Decimal("0"), Decimal(str(inv.balance_due)) - alloc_val)
+                inv.is_paid = inv.balance_due <= 0
+        db.delete(alloc)
+
     jnl.is_deleted = True
     db.commit()
     return None
+
+
+@router.get("/{party_id}/unallocated-credits")
+def list_unallocated_credits(
+    party_id: int,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return unallocated credit JournalEntry items (e.g. Sale Returns, Credit Notes) for a party."""
+    _get_party_or_404(party_id, db)
+    rows = db.execute(text("""
+        SELECT
+            j.id,
+            ABS(j.amount) AS total_credit,
+            COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE journal_id = j.id), 0) AS allocated_amount,
+            ABS(j.amount) - COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE journal_id = j.id), 0) AS unallocated,
+            j.entry_date,
+            j.description
+        FROM journal_entries j
+        WHERE j.party_id = :party_id
+          AND j.amount < 0
+          AND COALESCE(j.is_deleted, false) = false
+          AND (ABS(j.amount) - COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE journal_id = j.id), 0)) > 0.01
+        ORDER BY j.entry_date ASC, j.id ASC
+    """), {"party_id": party_id}).fetchall()
+
+    return [
+        {
+            "id": r.id,
+            "amount": float(r.total_credit),
+            "allocated_amount": float(r.allocated_amount),
+            "unallocated": float(r.unallocated),
+            "entry_date": r.entry_date,
+            "description": r.description,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/journal/{journal_id}/allocate")
+def allocate_journal_credit(
+    journal_id: int,
+    allocations: List[schemas.AllocationCreate],
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allocate an unallocated credit JournalEntry (e.g. Sale Return) against pending invoices."""
+    jnl = (
+        db.query(models.JournalEntry)
+        .filter(
+            models.JournalEntry.id == journal_id,
+            models.JournalEntry.is_deleted == False,
+        )
+        .first()
+    )
+    if not jnl:
+        raise HTTPException(status_code=404, detail="Journal entry not found")
+    if Decimal(str(jnl.amount)) >= 0:
+        raise HTTPException(status_code=400, detail="Only credit journal entries (amount < 0) can be allocated")
+
+    already_allocated = Decimal(str(
+        db.query(func.coalesce(func.sum(models.PaymentAllocation.allocated_amount), 0))
+        .filter(models.PaymentAllocation.journal_id == jnl.id)
+        .scalar() or 0
+    ))
+    remaining = abs(Decimal(str(jnl.amount))) - already_allocated
+
+    invoice_ids = [a.invoice_id for a in allocations]
+    invoices_map = {
+        inv.id: inv
+        for inv in db.query(models.Invoice)
+        .filter(
+            models.Invoice.id.in_(invoice_ids),
+            models.Invoice.party_id == jnl.party_id,
+            models.Invoice.is_deleted == False,
+        )
+        .all()
+    }
+
+    for alloc in allocations:
+        amt = Decimal(str(alloc.allocated_amount))
+        if amt <= 0:
+            continue
+        if remaining < amt:
+            raise HTTPException(status_code=400, detail="Allocations exceed remaining unallocated credit")
+
+        invoice = invoices_map.get(alloc.invoice_id)
+        if not invoice:
+            raise HTTPException(status_code=404, detail=f"Invoice {alloc.invoice_id} not found")
+        if Decimal(str(invoice.balance_due)) < amt:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Allocation exceeds balance due for invoice {alloc.invoice_id}",
+            )
+
+        db.add(models.PaymentAllocation(
+            journal_id=jnl.id,
+            invoice_id=invoice.id,
+            allocated_amount=amt,
+        ))
+        remaining -= amt
+        invoice.balance_due = Decimal(str(invoice.balance_due)) - amt
+        if invoice.balance_due <= 0:
+            invoice.balance_due = Decimal("0")
+            invoice.is_paid = True
+
+    db.commit()
+    return {
+        "journal_id": jnl.id,
+        "remaining_unallocated": float(remaining),
+    }
 
 
 # ── Party Item Rates ─────────────────────────────────────────────────────────
