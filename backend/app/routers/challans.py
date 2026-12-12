@@ -298,9 +298,10 @@ async def scan_challan(
     b64_img = base64.b64encode(img_bytes).decode("ascii")
 
     prompt = (
-        "Read this textile delivery challan / dispatch slip image. "
-        "Extract the customer/party name, challan number, date, and every fabric/item row with its meter/quantity and rate. "
-        "If rate is missing or blank on the slip, set rate to 0. Return JSON only."
+        "Read this textile delivery challan / dispatch slip image carefully. "
+        "A challan often has MULTIPLE item rows. Extract EVERY single fabric/item row separately as its own object in items[] "
+        "(do not merge or skip rows), with raw_item_name, meter (numeric quantity/meters), and rate (0 if blank/not printed). "
+        "Also extract raw_party_name, challan_number, and challan_date. Return JSON only."
     )
 
     gemini_payload = {

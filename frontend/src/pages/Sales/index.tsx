@@ -850,7 +850,7 @@ export function NewInvoice() {
                   <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--accent-dark)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <Sparkles size={14} /> AI Scan Suggestions ({scanResult.model_used})
                   </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     {watch('delivery_challan_url') && (
                       <button
                         type="button"
@@ -865,6 +865,24 @@ export function NewInvoice() {
                     <button
                       type="button"
                       className="action-pill-btn"
+                      style={{ background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)', border: '1px solid rgba(16, 185, 129, 0.3)' }}
+                      onClick={() => {
+                        if (scanResult.items?.length) {
+                          const scanned = scanResult.items.map((it: any) => ({
+                            item_name: it.suggested_item_name || it.raw_item_name || '',
+                            meter: Number(it.meter) || 0,
+                            rate: Number(it.rate) || 0,
+                          }));
+                          const existing = (watch('items') || []).filter((i: any) => i.item_name || i.meter);
+                          setValue('items', [...existing, ...scanned]);
+                        }
+                      }}
+                    >
+                      + Append ({scanResult.items?.length || 0})
+                    </button>
+                    <button
+                      type="button"
+                      className="action-pill-btn"
                       style={{ background: 'var(--accent)', color: '#fff' }}
                       onClick={() => {
                         if (scanResult.items?.length) {
@@ -876,7 +894,7 @@ export function NewInvoice() {
                         }
                       }}
                     >
-                      Apply Items ({scanResult.items?.length || 0})
+                      Replace Items ({scanResult.items?.length || 0})
                     </button>
                   </div>
                 </div>
@@ -916,21 +934,59 @@ export function NewInvoice() {
                 )}
 
                 {scanResult.items?.length > 0 && (
-                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 6 }}>
                     {scanResult.items.map((it: any, idx: number) => (
-                      <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, background: 'var(--bg-card)', padding: '5px 8px', borderRadius: 6, border: '1px solid var(--border)' }}>
-                        <span>
-                          <strong>{it.suggested_item_name || it.raw_item_name}</strong>
-                          {it.raw_item_name && it.suggested_item_name !== it.raw_item_name && (
-                            <span style={{ color: 'var(--text-muted)' }}> (slip: "{it.raw_item_name}")</span>
-                          )}
-                        </span>
-                        <span style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>
-                          {it.meter} m × ₹{it.rate}
-                          {it.rate_source === 'party_history' && <span style={{ color: 'var(--success)', marginLeft: 4 }}>(last rate)</span>}
-                        </span>
+                      <div key={idx} style={{ background: 'var(--bg-card)', padding: '7px 9px', borderRadius: 8, border: '1px solid var(--border)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                          <span>
+                            <strong>#{idx + 1} {it.suggested_item_name || it.raw_item_name}</strong>
+                            {it.raw_item_name && it.suggested_item_name !== it.raw_item_name && (
+                              <span style={{ color: 'var(--text-muted)' }}> (slip: "{it.raw_item_name}")</span>
+                            )}
+                          </span>
+                          <span style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>
+                            {it.meter} m × ₹{it.rate} = {formatCurrency((Number(it.meter) || 0) * (Number(it.rate) || 0))}
+                            {it.rate_source === 'party_history' && <span style={{ color: 'var(--success)', marginLeft: 4 }}>(last rate)</span>}
+                          </span>
+                        </div>
+                        {it.item_suggestions?.length > 1 && (
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 5 }}>
+                            {it.item_suggestions.map((sug: string) => (
+                              <button
+                                key={sug}
+                                type="button"
+                                className="action-pill-btn"
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: '2px 7px',
+                                  background: it.suggested_item_name === sug ? 'var(--accent)' : 'var(--bg-elevated)',
+                                  color: it.suggested_item_name === sug ? '#fff' : 'var(--text-secondary)',
+                                  border: '1px solid var(--border)',
+                                }}
+                                onClick={() => {
+                                  const nextItems = scanResult.items.map((row: any, rIdx: number) =>
+                                    rIdx === idx ? { ...row, suggested_item_name: sug } : row
+                                  );
+                                  setScanResult({ ...scanResult, items: nextItems });
+                                  if (watchItems?.[idx]) {
+                                    setValue(`items.${idx}.item_name`, sug);
+                                  }
+                                }}
+                              >
+                                {sug}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     ))}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, padding: '2px 4px', color: 'var(--text-primary)' }}>
+                      <span>Total Scanned: {scanResult.items.length} items</span>
+                      <span>
+                        {scanResult.items.reduce((s: number, it: any) => s + (Number(it.meter) || 0), 0).toFixed(2)} m ·{' '}
+                        {formatCurrency(scanResult.items.reduce((s: number, it: any) => s + (Number(it.meter) || 0) * (Number(it.rate) || 0), 0))}
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>
