@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     APP_NAME: str = "Maxwell Accounting"
     UNLOCK_CODE: str = "2809"
+    GEMINI_API_KEY: str = ""
+    GEMINI_SCAN_MODEL: str = "gemini-2.5-flash-lite"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

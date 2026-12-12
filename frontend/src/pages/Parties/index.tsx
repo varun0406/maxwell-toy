@@ -7,7 +7,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { partiesApi, paymentsApi, invoicesApi, analyticsApi, accountsApi } from '../../api/endpoints';
 import { formatCurrency, formatDateShort } from '../../utils/format';
-import { Plus, Phone, MapPin, Search, NotebookPen, FileText, CreditCard, X, Archive, ArrowLeft, ArrowUpDown, ChevronUp, ChevronDown } from 'lucide-react';
+import { Plus, Phone, MapPin, Search, NotebookPen, FileText, CreditCard, X, Archive, ArrowLeft, ArrowUpDown, ChevronUp, ChevronDown, Edit2, Undo2, Trash2 } from 'lucide-react';
 import { generateAndSharePartyStatement, openWhatsApp, generateAndShareLedger } from '../../utils/pdfGenerator';
 import { SecureActionModal } from '../../components/SecureActionModal';
 import CalculationEvidence from '../../components/CalculationEvidence';
@@ -228,7 +228,8 @@ export function PartyDetail() {
   const [tab, setTab] = useState<'ledger' | 'invoices' | 'payments'>('ledger');
   const [showAllocateModal, setShowAllocateModal] = useState(false);
   const [showJournalModal, setShowJournalModal] = useState(false);
-  const [secureAction, setSecureAction] = useState<{ type: 'payment' | 'journal', id: number } | null>(null);
+  const [editingJournal, setEditingJournal] = useState<any | null>(null);
+  const [secureAction, setSecureAction] = useState<{ type: 'payment' | 'journal' | 'reverse_journal' | 'edit_journal', id: number } | null>(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
@@ -499,6 +500,37 @@ export function PartyDetail() {
                           {entry.description && !entry.description.startsWith('BUSY:') && (
                             <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{entry.description}</p>
                           )}
+                          {entry.type === 'journal' && entry.record_id && (
+                            <div style={{ display: 'flex', gap: 6, marginTop: 4 }} onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                className="action-pill-btn"
+                                style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)', padding: '2px 7px' }}
+                                title="Edit Journal Entry"
+                                onClick={() => setSecureAction({ type: 'edit_journal', id: entry.record_id })}
+                              >
+                                <Edit2 size={11} /> Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="action-pill-btn"
+                                style={{ background: 'rgba(245,158,11,0.12)', color: '#b45309', padding: '2px 7px' }}
+                                title="Reverse Journal Entry"
+                                onClick={() => setSecureAction({ type: 'reverse_journal', id: entry.record_id })}
+                              >
+                                <Undo2 size={11} /> Reverse
+                              </button>
+                              <button
+                                type="button"
+                                className="action-pill-btn"
+                                style={{ background: 'rgba(239,68,68,0.1)', color: 'var(--danger)', padding: '2px 7px' }}
+                                title="Hide Journal Entry"
+                                onClick={() => setSecureAction({ type: 'journal', id: entry.record_id })}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          )}
                         </td>
                         <td style={{ padding: '9px 14px', textAlign: 'right', fontWeight: 600, color: isDebit ? 'var(--text-primary)' : 'transparent' }}>
                           {isDebit ? formatCurrency(Math.abs(amt)) : '—'}
@@ -669,24 +701,46 @@ export function PartyDetail() {
           />
       )}
 
-      {showJournalModal && (
+      {(showJournalModal || editingJournal) && (
         <JournalModal
           partyId={Number(id)}
-          onClose={() => setShowJournalModal(false)}
-          onSuccess={() => { setShowJournalModal(false); qc.invalidateQueries(); }}
+          editingJournal={editingJournal}
+          onClose={() => { setShowJournalModal(false); setEditingJournal(null); }}
+          onSuccess={() => { setShowJournalModal(false); setEditingJournal(null); qc.invalidateQueries(); }}
         />
       )}
 
       <SecureActionModal
         isOpen={secureAction !== null}
         onClose={() => setSecureAction(null)}
-        title={`Hide ${secureAction?.type === 'payment' ? 'Payment' : 'Journal Entry'}`}
-        message={`Enter Master PIN to hide this ${secureAction?.type}. Balances will be recalibrated.`}
+        title={
+          secureAction?.type === 'payment'
+            ? 'Hide Payment'
+            : secureAction?.type === 'edit_journal'
+              ? 'Edit Journal Entry'
+              : secureAction?.type === 'reverse_journal'
+                ? 'Reverse Journal Entry'
+                : 'Hide Journal Entry'
+        }
+        message={
+          secureAction?.type === 'edit_journal'
+            ? 'Enter Master PIN to edit this journal entry.'
+            : secureAction?.type === 'reverse_journal'
+              ? 'Enter Master PIN to create an offsetting reversal entry and restore any linked bill balance.'
+              : `Enter Master PIN to hide this ${secureAction?.type === 'payment' ? 'payment' : 'journal entry'}. Balances will be recalibrated.`
+        }
         onConfirm={async () => {
           if (secureAction?.type === 'payment') {
             await paymentsApi.delete(secureAction.id);
           } else if (secureAction?.type === 'journal') {
             await partiesApi.deleteJournalEntry(secureAction.id);
+          } else if (secureAction?.type === 'reverse_journal') {
+            await partiesApi.reverseJournalEntry(secureAction.id);
+          } else if (secureAction?.type === 'edit_journal') {
+            const jnlRes = await partiesApi.getJournalEntry(secureAction.id);
+            setEditingJournal(jnlRes.data);
+            setSecureAction(null);
+            return;
           }
           qc.invalidateQueries();
           setSecureAction(null);
@@ -1291,7 +1345,7 @@ function EditPartyModal({ party, onClose, onSuccess }: { party: any; onClose: ()
 }
 
 // ── Journal Entry Modal ──────────────────────────────────────────────────────────
-function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClose: () => void; onSuccess: () => void }) {
+function JournalModal({ partyId, editingJournal, onClose, onSuccess }: { partyId: number; editingJournal?: any; onClose: () => void; onSuccess: () => void }) {
   const { data: accounts } = useQuery({ queryKey: ['accounts'], queryFn: () => accountsApi.list(), select: r => r.data });
   const { data: partyInvoices = [] } = useQuery({
     queryKey: ['party-invoices-for-journal', partyId],
@@ -1299,18 +1353,20 @@ function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClos
   });
 
   const [form, setForm] = useState({
-    amount: '',
-    entry_date: new Date().toISOString().split('T')[0],
-    description: '',
-    type: 'charge', // charge = positive, discount = negative
-    account_id: '',
-    invoice_id: '',
+    amount: editingJournal ? String(Math.abs(Number(editingJournal.amount))) : '',
+    entry_date: editingJournal?.entry_date
+      ? String(editingJournal.entry_date).split('T')[0]
+      : new Date().toISOString().split('T')[0],
+    description: editingJournal?.description || '',
+    type: editingJournal && Number(editingJournal.amount) < 0 ? 'discount' : 'charge',
+    account_id: editingJournal?.account_id ? String(editingJournal.account_id) : '',
+    invoice_id: editingJournal?.invoice_id ? String(editingJournal.invoice_id) : '',
   });
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
 
   const availableInvoices = form.type === 'discount'
-    ? partyInvoices.filter((inv: any) => Number(inv.balance_due) > 0)
+    ? partyInvoices.filter((inv: any) => Number(inv.balance_due) > 0 || inv.id === editingJournal?.invoice_id)
     : partyInvoices;
 
   const selectedInvoice = partyInvoices.find((inv: any) => inv.id === Number(form.invoice_id));
@@ -1321,20 +1377,30 @@ function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClos
   const onSubmit = async () => {
     if (loading) return;
     if (!form.amount || Number(form.amount) <= 0) { setErr('Amount must be > 0'); return; }
-    if (form.type === 'discount' && selectedInvoice && Number(form.amount) > Number(selectedInvoice.balance_due)) {
+    if (form.type === 'discount' && selectedInvoice && !editingJournal && Number(form.amount) > Number(selectedInvoice.balance_due)) {
       setErr(`Discount cannot exceed selected bill balance due (${formatCurrency(selectedInvoice.balance_due)})`);
       return;
     }
     setLoading(true); setErr('');
     try {
       const finalAmount = form.type === 'charge' ? Number(form.amount) : -Number(form.amount);
-      await partiesApi.addJournalEntry(partyId, {
-        amount: finalAmount,
-        entry_date: new Date(form.entry_date).toISOString(),
-        account_id: form.account_id ? Number(form.account_id) : undefined,
-        invoice_id: form.invoice_id ? Number(form.invoice_id) : undefined,
-        description: form.description
-      });
+      if (editingJournal) {
+        await partiesApi.updateJournalEntry(editingJournal.id, {
+          amount: finalAmount,
+          entry_date: new Date(form.entry_date).toISOString(),
+          account_id: form.account_id ? Number(form.account_id) : null,
+          invoice_id: form.invoice_id ? Number(form.invoice_id) : null,
+          description: form.description,
+        });
+      } else {
+        await partiesApi.addJournalEntry(partyId, {
+          amount: finalAmount,
+          entry_date: new Date(form.entry_date).toISOString(),
+          account_id: form.account_id ? Number(form.account_id) : undefined,
+          invoice_id: form.invoice_id ? Number(form.invoice_id) : undefined,
+          description: form.description
+        });
+      }
       onSuccess();
     } catch (e: any) {
       setErr(e?.response?.data?.detail || 'Failed to save journal entry');
@@ -1345,7 +1411,7 @@ function JournalModal({ partyId, onClose, onSuccess }: { partyId: number; onClos
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal-sheet" onClick={e => e.stopPropagation()}>
         <div className="modal-handle" />
-        <h2 className="modal-title">General Account Adjustment</h2>
+        <h2 className="modal-title">{editingJournal ? 'Edit Journal Entry' : 'General Account Adjustment'}</h2>
         <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 16 }}>Use this to round-off balances, apply discounts, or charge penalties.</p>
         
         {err && <div style={{ color: 'var(--danger)', fontSize: 13, marginBottom: 12 }}>{err}</div>}

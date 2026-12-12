@@ -29,6 +29,10 @@ export const partiesApi = {
     api.get(`/parties/${id}/ledger`, { params: { ...(fromDate ? { from_date: fromDate } : {}), ...(toDate ? { to_date: toDate } : {}) } }),
   addJournalEntry: (id: number, data: { amount: number; entry_date: string; description: string; account_id?: number; invoice_id?: number }) =>
     api.post(`/parties/${id}/journal`, data),
+  getJournalEntry: (journalId: number) => api.get(`/parties/journal/${journalId}`),
+  updateJournalEntry: (journalId: number, data: { amount?: number; entry_date?: string; description?: string; account_id?: number | null; invoice_id?: number | null }) =>
+    api.put(`/parties/journal/${journalId}`, data),
+  reverseJournalEntry: (journalId: number) => api.post(`/parties/journal/${journalId}/reverse`),
   deleteJournalEntry: (journalId: number) => api.delete(`/parties/journal/${journalId}`),
   unallocatedCredits: (id: number) => api.get(`/parties/${id}/unallocated-credits`),
   allocateJournal: (journalId: number, allocations: { invoice_id: number; allocated_amount: number }[]) =>
@@ -96,6 +100,15 @@ export const challansApi = {
     api.post(`/challans/${challanId}/link?invoice_id=${invoiceId}`),
   delete: (challanId: number) =>
     api.delete(`/challans/${challanId}`),
+  scan: (opts: { file?: File; imageUrl?: string; hd?: boolean }) => {
+    const formData = new FormData();
+    if (opts.file) formData.append('file', opts.file);
+    if (opts.imageUrl) formData.append('image_url', opts.imageUrl);
+    if (opts.hd) formData.append('hd', 'true');
+    return api.post('/challans/scan', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
 };
 
 // ── Payments ─────────────────────────────────────────────────────────────────

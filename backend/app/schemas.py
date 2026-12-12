@@ -295,6 +295,13 @@ class JournalEntryCreate(BaseModel):
     invoice_id: Optional[int] = None
     description: Optional[str] = None
 
+class JournalEntryUpdate(BaseModel):
+    amount: Optional[Decimal] = None
+    entry_date: Optional[datetime] = None
+    account_id: Optional[int] = None
+    invoice_id: Optional[int] = None
+    description: Optional[str] = None
+
 class JournalEntryOut(BaseModel):
     id: int
     party_id: int

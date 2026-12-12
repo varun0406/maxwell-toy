@@ -494,6 +494,164 @@ def delete_journal(
     return None
 
 
+def _reverse_journal_allocations(jnl: models.JournalEntry, db: Session) -> None:
+    """Restore invoice balance_due for any PaymentAllocation linked to this JournalEntry."""
+    allocs = (
+        db.query(models.PaymentAllocation)
+        .filter(models.PaymentAllocation.journal_id == jnl.id)
+        .all()
+    )
+    jnl_amt = Decimal(str(jnl.amount))
+    for alloc in allocs:
+        inv = db.query(models.Invoice).filter(models.Invoice.id == alloc.invoice_id).first()
+        if inv:
+            alloc_val = Decimal(str(alloc.allocated_amount))
+            if jnl_amt < 0:
+                inv.balance_due = Decimal(str(inv.balance_due)) + alloc_val
+                if inv.balance_due > 0:
+                    inv.is_paid = False
+            else:
+                inv.balance_due = max(Decimal("0"), Decimal(str(inv.balance_due)) - alloc_val)
+                inv.is_paid = inv.balance_due <= 0
+        db.delete(alloc)
+
+
+@router.get("/journal/{journal_id}")
+def get_journal_entry(
+    journal_id: int,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    jnl = (
+        db.query(models.JournalEntry)
+        .filter(models.JournalEntry.id == journal_id, models.JournalEntry.is_deleted == False)
+        .first()
+    )
+    if not jnl:
+        raise HTTPException(status_code=404, detail="Journal entry not found")
+    alloc = (
+        db.query(models.PaymentAllocation)
+        .filter(models.PaymentAllocation.journal_id == jnl.id)
+        .first()
+    )
+    return {
+        "id": jnl.id,
+        "party_id": jnl.party_id,
+        "account_id": jnl.account_id,
+        "amount": float(jnl.amount),
+        "entry_date": jnl.entry_date,
+        "description": jnl.description,
+        "invoice_id": alloc.invoice_id if alloc else None,
+    }
+
+
+@router.put("/journal/{journal_id}", response_model=schemas.JournalEntryOut)
+def update_journal_entry(
+    journal_id: int,
+    payload: schemas.JournalEntryUpdate,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    jnl = (
+        db.query(models.JournalEntry)
+        .filter(models.JournalEntry.id == journal_id, models.JournalEntry.is_deleted == False)
+        .first()
+    )
+    if not jnl:
+        raise HTTPException(status_code=404, detail="Journal entry not found")
+
+    # Reverse existing bill allocations before applying updated values
+    _reverse_journal_allocations(jnl, db)
+    db.flush()
+
+    new_amt = Decimal(str(payload.amount)) if payload.amount is not None else Decimal(str(jnl.amount))
+    if payload.entry_date is not None:
+        jnl.entry_date = payload.entry_date
+    if payload.account_id is not None:
+        jnl.account_id = payload.account_id
+    elif "account_id" in payload.model_fields_set:
+        jnl.account_id = None
+    if payload.description is not None:
+        jnl.description = payload.description
+    jnl.amount = new_amt
+    jnl.contra_amount = abs(new_amt)
+
+    if payload.invoice_id is not None and new_amt != 0:
+        linked_invoice = (
+            db.query(models.Invoice)
+            .filter(
+                models.Invoice.id == payload.invoice_id,
+                models.Invoice.party_id == jnl.party_id,
+                models.Invoice.is_deleted == False,
+            )
+            .first()
+        )
+        if not linked_invoice:
+            raise HTTPException(status_code=404, detail="Linked invoice not found for this party")
+        abs_amt = abs(new_amt)
+        if new_amt < 0 and abs_amt > Decimal(str(linked_invoice.balance_due)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Discount amount ({abs_amt}) exceeds invoice balance due ({linked_invoice.balance_due})",
+            )
+        db.add(models.PaymentAllocation(
+            journal_id=jnl.id,
+            invoice_id=linked_invoice.id,
+            allocated_amount=abs_amt,
+        ))
+        if new_amt < 0:
+            linked_invoice.balance_due = Decimal(str(linked_invoice.balance_due)) - abs_amt
+            if linked_invoice.balance_due <= 0:
+                linked_invoice.balance_due = Decimal("0")
+                linked_invoice.is_paid = True
+        else:
+            linked_invoice.balance_due = Decimal(str(linked_invoice.balance_due)) + abs_amt
+            linked_invoice.is_paid = False
+
+    db.commit()
+    db.refresh(jnl)
+    result = schemas.JournalEntryOut.model_validate(jnl)
+    if jnl.account_master:
+        result.account_name = jnl.account_master.name
+    return result
+
+
+@router.post("/journal/{journal_id}/reverse", response_model=schemas.JournalEntryOut, status_code=status.HTTP_201_CREATED)
+def reverse_journal_entry(
+    journal_id: int,
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create an offsetting counter-entry and restore any linked invoice balance_due."""
+    from datetime import datetime, timezone
+    jnl = (
+        db.query(models.JournalEntry)
+        .filter(models.JournalEntry.id == journal_id, models.JournalEntry.is_deleted == False)
+        .first()
+    )
+    if not jnl:
+        raise HTTPException(status_code=404, detail="Journal entry not found")
+
+    _reverse_journal_allocations(jnl, db)
+
+    rev = models.JournalEntry(
+        party_id=jnl.party_id,
+        account_id=jnl.account_id,
+        created_by=current_user.id,
+        amount=-Decimal(str(jnl.amount)),
+        contra_amount=abs(Decimal(str(jnl.amount))),
+        entry_date=datetime.now(timezone.utc),
+        description=f"Reversal of JRN-{jnl.id}: {jnl.description or ''}".strip(),
+    )
+    db.add(rev)
+    db.commit()
+    db.refresh(rev)
+    result = schemas.JournalEntryOut.model_validate(rev)
+    if rev.account_master:
+        result.account_name = rev.account_master.name
+    return result
+
+
 @router.get("/{party_id}/unallocated-credits")
 def list_unallocated_credits(
     party_id: int,

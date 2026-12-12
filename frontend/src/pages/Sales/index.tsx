@@ -4,9 +4,9 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient, keepPreviousData } from '@tanstack/react-query';
-import { invoicesApi, partiesApi, addressBookApi } from '../../api/endpoints';
+import { invoicesApi, partiesApi, addressBookApi, challansApi } from '../../api/endpoints';
 import { formatCurrency, formatDate } from '../../utils/format';
-import { Share as ShareIcon, Plus, ChevronLeft, X, Search, MapPin, Edit2, Trash2, Image as ImageIcon, Copy, CreditCard, Filter, FileText, Undo2, Camera } from 'lucide-react';
+import { Share as ShareIcon, Plus, ChevronLeft, X, Search, MapPin, Edit2, Trash2, Image as ImageIcon, Copy, CreditCard, Filter, FileText, Undo2, Camera, Sparkles } from 'lucide-react';
 import { generateAndShareInvoice } from '../../utils/pdfGenerator';
 import { SecureActionModal } from '../../components/SecureActionModal';
 import { SearchCombobox } from '../../components/SearchCombobox';
@@ -368,7 +368,60 @@ export function NewInvoice() {
   const [addressSearch, setAddressSearch] = useState('');
   const [showNewAddressForm, setShowNewAddressForm] = useState(false);
   const [uploadingChallan, setUploadingChallan] = useState(false);
+  const [scanningChallan, setScanningChallan] = useState(false);
+  const [scanResult, setScanResult] = useState<any | null>(null);
   const [viewChallanModalUrl, setViewChallanModalUrl] = useState<string | null>(null);
+
+  const applyScanResult = (data: any) => {
+    setScanResult(data);
+    // Auto-select top party if none selected yet and confidence >= 70
+    if (!watch('party_id') && data?.suggested_parties?.length > 0 && data.suggested_parties[0].score >= 70) {
+      const topParty = data.suggested_parties[0];
+      setValue('party_id', Number(topParty.id));
+      const fullParty = parties.find((p: any) => p.id === Number(topParty.id));
+      if (fullParty) {
+        setValue('billing_address', [fullParty.billing_address_line1, fullParty.billing_address_line2, fullParty.billing_address_line3, fullParty.billing_city].filter(Boolean).join(', '));
+        setValue('shipping_address', [fullParty.shipping_address_line1, fullParty.shipping_address_line2, fullParty.shipping_address_line3, fullParty.shipping_city].filter(Boolean).join(', '));
+      }
+    }
+    // Auto-fill items if form only has the initial blank row
+    const curItems = watch('items') || [];
+    const isBlank = curItems.length === 1 && !curItems[0]?.item_name && !curItems[0]?.meter;
+    if (isBlank && Array.isArray(data?.items) && data.items.length > 0) {
+      setValue('items', data.items.map((it: any) => ({
+        item_name: it.suggested_item_name || it.raw_item_name || '',
+        meter: Number(it.meter) || 0,
+        rate: Number(it.rate) || 0,
+      })));
+    }
+  };
+
+  const handleScanChallan = async (opts: { file?: File; imageUrl?: string; hd?: boolean }) => {
+    setScanningChallan(true);
+    try {
+      let fileToScan = opts.file;
+      if (fileToScan) {
+        fileToScan = await compressImageIfNeeded(fileToScan);
+        // Also upload & attach to invoice if not already attached
+        if (!watch('delivery_challan_url')) {
+          setUploadingChallan(true);
+          try {
+            const up = await invoicesApi.upload(fileToScan);
+            setValue('delivery_challan_url', up.data.url);
+          } finally {
+            setUploadingChallan(false);
+          }
+        }
+      }
+      const res = await challansApi.scan({ file: fileToScan, imageUrl: opts.imageUrl, hd: opts.hd });
+      applyScanResult(res.data);
+    } catch (err: any) {
+      const msg = err?.response?.data?.detail || err?.message || 'AI scan failed';
+      alert(`Challan AI Scan failed: ${msg}`);
+    } finally {
+      setScanningChallan(false);
+    }
+  };
 
   const handleChallanUpload = async (file: File) => {
     setUploadingChallan(true);
@@ -679,7 +732,18 @@ export function NewInvoice() {
                   </div>
                 </div>
 
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0, flexWrap: 'wrap' }}>
+                  {!viewId && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={scanningChallan}
+                      style={{ padding: '6px 12px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4, background: 'rgba(217, 154, 0, 0.14)', color: 'var(--accent-dark)', border: '1px solid rgba(217, 154, 0, 0.35)', fontWeight: 700 }}
+                      onClick={() => handleScanChallan({ imageUrl: watch('delivery_challan_url')! })}
+                    >
+                      <Sparkles size={14} /> {scanningChallan ? 'Scanning…' : 'AI Scan'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-sm btn-secondary"
@@ -693,7 +757,7 @@ export function NewInvoice() {
                       type="button"
                       className="btn btn-sm btn-secondary"
                       style={{ padding: '6px 10px', fontSize: 12, color: 'var(--danger)' }}
-                      onClick={() => setValue('delivery_challan_url', '')}
+                      onClick={() => { setValue('delivery_challan_url', ''); setScanResult(null); }}
                       title="Remove Challan"
                     >
                       <Trash2 size={14} />
@@ -706,7 +770,7 @@ export function NewInvoice() {
                 No delivery challan attached.
               </p>
             ) : (
-              <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                 <label
                   htmlFor="challan-camera"
                   className="btn btn-secondary"
@@ -741,7 +805,134 @@ export function NewInvoice() {
                 >
                   <ImageIcon size={16} /> Upload File
                 </label>
-                {uploadingChallan && <div className="spinner" style={{ width: 20, height: 20 }} />}
+                <label
+                  htmlFor="challan-ai-scan-input"
+                  className="btn"
+                  style={{
+                    flex: 1,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 8,
+                    cursor: scanningChallan ? 'not-allowed' : 'pointer',
+                    opacity: scanningChallan ? 0.6 : 1,
+                    padding: '10px 14px',
+                    margin: 0,
+                    background: 'rgba(217, 154, 0, 0.14)',
+                    color: 'var(--accent-dark)',
+                    border: '1px solid rgba(217, 154, 0, 0.35)',
+                    fontWeight: 700,
+                  }}
+                >
+                  <Sparkles size={16} /> {scanningChallan ? 'Scanning…' : 'AI Scan Challan'}
+                </label>
+                <input
+                  id="challan-ai-scan-input"
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  style={{ display: 'none' }}
+                  disabled={scanningChallan || uploadingChallan}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleScanChallan({ file: f });
+                    e.target.value = '';
+                  }}
+                />
+                {(uploadingChallan || scanningChallan) && <div className="spinner" style={{ width: 20, height: 20 }} />}
+              </div>
+            )}
+
+            {/* AI Scan Suggestions Card */}
+            {scanResult && !viewId && (
+              <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: 'rgba(217, 154, 0, 0.06)', border: '1px solid rgba(217, 154, 0, 0.25)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--accent-dark)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <Sparkles size={14} /> AI Scan Suggestions ({scanResult.model_used})
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {watch('delivery_challan_url') && (
+                      <button
+                        type="button"
+                        className="action-pill-btn"
+                        disabled={scanningChallan}
+                        style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)', border: '1px solid var(--border)' }}
+                        onClick={() => handleScanChallan({ imageUrl: watch('delivery_challan_url')!, hd: true })}
+                      >
+                        {scanningChallan ? 'Scanning…' : 'Re-scan (HD)'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="action-pill-btn"
+                      style={{ background: 'var(--accent)', color: '#fff' }}
+                      onClick={() => {
+                        if (scanResult.items?.length) {
+                          setValue('items', scanResult.items.map((it: any) => ({
+                            item_name: it.suggested_item_name || it.raw_item_name || '',
+                            meter: Number(it.meter) || 0,
+                            rate: Number(it.rate) || 0,
+                          })));
+                        }
+                      }}
+                    >
+                      Apply Items ({scanResult.items?.length || 0})
+                    </button>
+                  </div>
+                </div>
+
+                {scanResult.raw_party_name && (
+                  <div style={{ marginBottom: 8 }}>
+                    <p style={{ fontSize: 11.5, color: 'var(--text-secondary)', margin: '0 0 4px' }}>
+                      Detected Party: <strong>{scanResult.raw_party_name}</strong>
+                    </p>
+                    {scanResult.suggested_parties?.length > 0 && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {scanResult.suggested_parties.map((sp: any) => (
+                          <button
+                            key={sp.id}
+                            type="button"
+                            className="action-pill-btn"
+                            style={{
+                              background: Number(watchPartyId) === Number(sp.id) ? 'var(--accent)' : 'var(--bg-card)',
+                              color: Number(watchPartyId) === Number(sp.id) ? '#fff' : 'var(--text-primary)',
+                              border: '1px solid var(--border)',
+                            }}
+                            onClick={() => {
+                              setValue('party_id', Number(sp.id));
+                              const fullParty = parties.find((p: any) => p.id === Number(sp.id));
+                              if (fullParty) {
+                                setValue('billing_address', [fullParty.billing_address_line1, fullParty.billing_address_line2, fullParty.billing_address_line3, fullParty.billing_city].filter(Boolean).join(', '));
+                                setValue('shipping_address', [fullParty.shipping_address_line1, fullParty.shipping_address_line2, fullParty.shipping_address_line3, fullParty.shipping_city].filter(Boolean).join(', '));
+                              }
+                            }}
+                          >
+                            {sp.name} ({sp.score}%)
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {scanResult.items?.length > 0 && (
+                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {scanResult.items.map((it: any, idx: number) => (
+                      <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, background: 'var(--bg-card)', padding: '5px 8px', borderRadius: 6, border: '1px solid var(--border)' }}>
+                        <span>
+                          <strong>{it.suggested_item_name || it.raw_item_name}</strong>
+                          {it.raw_item_name && it.suggested_item_name !== it.raw_item_name && (
+                            <span style={{ color: 'var(--text-muted)' }}> (slip: "{it.raw_item_name}")</span>
+                          )}
+                        </span>
+                        <span style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>
+                          {it.meter} m × ₹{it.rate}
+                          {it.rate_source === 'party_history' && <span style={{ color: 'var(--success)', marginLeft: 4 }}>(last rate)</span>}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>

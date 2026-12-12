@@ -1,11 +1,17 @@
+import base64
+import json
+import os
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+import httpx
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 
 from .. import models, schemas
 from ..auth import get_current_user
+from ..config import settings
 from ..database import get_db
 
 router = APIRouter(prefix="/challans", tags=["challans"])
@@ -227,4 +233,220 @@ def delete_challan(
     db.delete(challan)
     db.commit()
     return {"status": "success", "deleted_id": challan_id}
+
+
+def _fuzzy_score(query: str, target: str) -> float:
+    """Fast local similarity score (0..100) combining sequence ratio & token overlap."""
+    q = " ".join((query or "").lower().split())
+    t = " ".join((target or "").lower().split())
+    if not q or not t:
+        return 0.0
+    if q == t:
+        return 100.0
+    seq = SequenceMatcher(None, q, t).ratio() * 100.0
+    q_tokens = set(q.replace("(", " ").replace(")", " ").replace("-", " ").split())
+    t_tokens = set(t.replace("(", " ").replace(")", " ").replace("-", " ").split())
+    if q_tokens and t_tokens:
+        overlap = len(q_tokens & t_tokens) / max(len(q_tokens), 1) * 100.0
+        if q in t:
+            overlap = max(overlap, 88.0)
+        return max(seq, overlap * 0.9 + seq * 0.1)
+    return seq
+
+
+@router.post("/scan")
+async def scan_challan(
+    file: Optional[UploadFile] = File(None),
+    image_url: Optional[str] = Form(None),
+    hd: bool = Form(False),
+    current_user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Cost-effective (< ₹0.10/scan) AI Delivery Challan scanner using Gemini Flash-Lite + local DB matching.
+    Accepts either an uploaded image file or an existing image_url.
+    """
+    api_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY is not configured on the server.",
+        )
+
+    if file is None and not image_url:
+        raise HTTPException(status_code=400, detail="Provide either a challan image file or image_url.")
+
+    mime_type = "image/jpeg"
+    if file is not None:
+        img_bytes = await file.read()
+        if file.content_type and file.content_type.startswith("image/"):
+            mime_type = file.content_type
+    else:
+        async with httpx.AsyncClient(timeout=20.0) as http:
+            resp = await http.get(image_url)
+            if resp.status_code != 200:
+                raise HTTPException(status_code=400, detail="Could not fetch challan image from URL.")
+            img_bytes = resp.content
+            ct = resp.headers.get("content-type", "")
+            if ct.startswith("image/"):
+                mime_type = ct.split(";")[0]
+
+    if not img_bytes:
+        raise HTTPException(status_code=400, detail="Empty image provided.")
+
+    model = "gemini-2.5-flash" if hd else (settings.GEMINI_SCAN_MODEL or "gemini-2.5-flash-lite")
+    b64_img = base64.b64encode(img_bytes).decode("ascii")
+
+    prompt = (
+        "Read this textile delivery challan / dispatch slip image. "
+        "Extract the customer/party name, challan number, date, and every fabric/item row with its meter/quantity and rate. "
+        "If rate is missing or blank on the slip, set rate to 0. Return JSON only."
+    )
+
+    gemini_payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": mime_type, "data": b64_img}},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "raw_party_name": {"type": "STRING", "nullable": True},
+                    "challan_number": {"type": "STRING", "nullable": True},
+                    "challan_date": {"type": "STRING", "nullable": True},
+                    "items": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "raw_item_name": {"type": "STRING"},
+                                "meter": {"type": "NUMBER"},
+                                "rate": {"type": "NUMBER"},
+                            },
+                            "required": ["raw_item_name", "meter", "rate"],
+                        },
+                    },
+                },
+                "required": ["items"],
+            },
+        },
+    }
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    async with httpx.AsyncClient(timeout=35.0) as http:
+        g_resp = await http.post(url, json=gemini_payload)
+        if g_resp.status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail=f"AI scan failed ({g_resp.status_code}): {g_resp.text[:200]}",
+            )
+        g_data = g_resp.json()
+
+    try:
+        raw_text = g_data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to parse AI response: {exc}")
+
+    raw_party = (parsed.get("raw_party_name") or "").strip()
+    raw_items = parsed.get("items") or []
+
+    # 1. Local fuzzy match against active Parties (₹0 cost)
+    suggested_parties = []
+    if raw_party:
+        all_parties = db.query(models.Party).filter(models.Party.is_active == True).all()
+        scored_parties = []
+        for p in all_parties:
+            score = _fuzzy_score(raw_party, p.name)
+            if score >= 35:
+                scored_parties.append({
+                    "id": p.id,
+                    "name": p.name,
+                    "billing_city": p.billing_city,
+                    "phone": p.phone,
+                    "score": round(score, 1),
+                })
+        scored_parties.sort(key=lambda x: x["score"], reverse=True)
+        suggested_parties = scored_parties[:3]
+
+    best_party_id = (
+        suggested_parties[0]["id"]
+        if suggested_parties and suggested_parties[0]["score"] >= 55
+        else None
+    )
+
+    # 2. Load ItemMaster catalog & best party's historical item rates (₹0 cost)
+    catalog_items = db.query(models.ItemMaster).all()
+    catalog_rates = {it.name: float(it.default_rate or 0) for it in catalog_items}
+
+    party_history_rates = {}
+    if best_party_id:
+        hist_rows = (
+            db.query(models.InvoiceItem.item_name, models.InvoiceItem.rate)
+            .join(models.Invoice, models.Invoice.id == models.InvoiceItem.invoice_id)
+            .filter(models.Invoice.party_id == best_party_id, models.Invoice.is_deleted == False)
+            .order_by(models.Invoice.invoice_date.desc(), models.InvoiceItem.id.desc())
+            .all()
+        )
+        for item_name, rate in hist_rows:
+            if item_name and item_name not in party_history_rates and rate is not None:
+                party_history_rates[item_name] = float(rate)
+
+    all_item_names = list(dict.fromkeys(list(party_history_rates.keys()) + list(catalog_rates.keys())))
+
+    # 3. Fuzzy match each extracted item & resolve rate
+    enriched_items = []
+    for row in raw_items:
+        raw_name = (row.get("raw_item_name") or "").strip()
+        meter = float(row.get("meter") or 0)
+        slip_rate = float(row.get("rate") or 0)
+
+        scored_items = []
+        if raw_name and all_item_names:
+            for cand in all_item_names:
+                s = _fuzzy_score(raw_name, cand)
+                if s >= 35:
+                    scored_items.append({"name": cand, "score": round(s, 1)})
+            scored_items.sort(key=lambda x: x["score"], reverse=True)
+
+        top_suggestions = [x["name"] for x in scored_items[:3]]
+        matched_name = scored_items[0]["name"] if scored_items and scored_items[0]["score"] >= 55 else raw_name
+
+        if slip_rate > 0:
+            final_rate = slip_rate
+            rate_source = "challan"
+        elif matched_name in party_history_rates:
+            final_rate = party_history_rates[matched_name]
+            rate_source = "party_history"
+        elif matched_name in catalog_rates and catalog_rates[matched_name] > 0:
+            final_rate = catalog_rates[matched_name]
+            rate_source = "item_master"
+        else:
+            final_rate = 0.0
+            rate_source = None
+
+        enriched_items.append({
+            "raw_item_name": raw_name,
+            "suggested_item_name": matched_name,
+            "item_suggestions": top_suggestions,
+            "meter": meter,
+            "rate": final_rate,
+            "rate_source": rate_source,
+        })
+
+    return {
+        "model_used": model,
+        "raw_party_name": raw_party or None,
+        "challan_number": parsed.get("challan_number"),
+        "challan_date": parsed.get("challan_date"),
+        "suggested_parties": suggested_parties,
+        "items": enriched_items,
+    }
 
